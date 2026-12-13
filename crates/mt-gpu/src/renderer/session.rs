@@ -128,6 +128,8 @@ mod pending_spawn;
 
 #[cfg(debug_assertions)]
 pub use pending_spawn::InitialSessionSpawnGate;
+#[cfg(not(target_os = "macos"))]
+pub use pending_spawn::set_main_thread_dispatcher;
 use pending_spawn::*;
 
 enum PendingCwd {
@@ -753,6 +755,22 @@ impl Renderer {
         self.start_session_in(None);
     }
 
+    /// Spawns a Windows session with an optional explicit shell executable/command override.
+    #[cfg(windows)]
+    pub fn start_session_with_shell(&mut self, shell: Option<&str>) {
+        if self.session.is_some() {
+            return;
+        }
+        let cwd = self.session_start_dir(None);
+        let spawned_at = self.win_size();
+        let shell_os = shell
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(std::ffi::OsStr::new);
+        let result = Session::spawn_with_shell(spawned_at, self.theme, cwd.as_deref(), shell_os);
+        self.adopt_spawned_session(result, spawned_at);
+    }
+
     /// Begins the ordinary first session without performing fork/exec on the main thread.
     ///
     /// `Session::spawn_in` owns no AppKit or Metal state. All values crossing the thread
@@ -1041,6 +1059,21 @@ impl Renderer {
                 self.reset_tab_activity();
                 self.session = Some(session);
                 self.session_started = Some(std::time::Instant::now());
+                #[cfg(windows)]
+                {
+                    self.local_dock_buf.clear();
+                    self.local_dock_cursor = 0;
+                    self.local_dock_history_idx = None;
+                    self.local_dock_draft.clear();
+                    self.local_dock_tab = None;
+                    if self.local_dock_enabled
+                        && let Some(session) = &mut self.session
+                    {
+                        session.set_feed_bottom_anchor(true);
+                        session.set_local_edit_line("", 0, "");
+                        self.dock_startup = DockStartupState::Active;
+                    }
+                }
                 // The child was born at `spawned_at`. Window restoration, a backing-scale
                 // move or an early resize may have changed the answer while the worker was
                 // running; only that difference owes a resize. An exact spawn must not get
@@ -1842,6 +1875,680 @@ impl Renderer {
             srgb_to_linear(bg[2]) * a,
             a,
         ]
+    }
+}
+
+#[cfg(windows)]
+fn windows_history_path() -> Option<std::path::PathBuf> {
+    std::env::var_os("LOCALAPPDATA")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("USERPROFILE")
+                .filter(|v| !v.is_empty())
+                .map(|u| std::path::PathBuf::from(u).join("AppData").join("Local"))
+        })
+        .map(|base| base.join("metalterm").join("history.txt"))
+}
+
+#[cfg(windows)]
+fn psreadline_history_path() -> Option<std::path::PathBuf> {
+    std::env::var_os("APPDATA")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("USERPROFILE")
+                .filter(|v| !v.is_empty())
+                .map(|u| std::path::PathBuf::from(u).join("AppData").join("Roaming"))
+        })
+        .map(|base| {
+            base.join("Microsoft")
+                .join("Windows")
+                .join("PowerShell")
+                .join("PSReadLine")
+                .join("ConsoleHost_history.txt")
+        })
+}
+
+#[cfg(windows)]
+fn push_dedup_history(out: &mut Vec<String>, line: &str) {
+    let trimmed = line.trim_end_matches(['\r', '\n']);
+    if trimmed.trim().is_empty() || trimmed.contains('\n') || trimmed.len() > 2048 {
+        return;
+    }
+    if out.last().map(String::as_str) == Some(trimmed) {
+        return;
+    }
+    if let Some(pos) = out.iter().position(|existing| existing == trimmed) {
+        out.remove(pos);
+    }
+    if out.len() >= 500 {
+        out.remove(0);
+    }
+    out.push(trimmed.to_owned());
+}
+
+#[cfg(windows)]
+pub(super) fn load_windows_dock_history() -> Vec<String> {
+    let mut history = Vec::new();
+    for path in [psreadline_history_path(), windows_history_path()]
+        .into_iter()
+        .flatten()
+    {
+        if let Ok(contents) = std::fs::read_to_string(path) {
+            let slice = if contents.len() > 128 * 1024 {
+                let start = contents.len() - 128 * 1024;
+                let adj = contents
+                    .char_indices()
+                    .find(|(idx, _)| *idx >= start)
+                    .map_or(contents.len(), |(idx, _)| idx);
+                contents[adj..]
+                    .split_once('\n')
+                    .map_or("", |(_, rest)| rest)
+            } else {
+                &contents
+            };
+            for line in slice.lines() {
+                push_dedup_history(&mut history, line);
+            }
+        }
+    }
+    history
+}
+
+#[cfg(windows)]
+fn append_windows_dock_history(cmd: &str) {
+    use std::io::Write;
+
+    if cmd.trim().is_empty() || cmd.contains('\n') || cmd.len() > 2048 {
+        return;
+    }
+    let Some(path) = windows_history_path() else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = writeln!(file, "{cmd}");
+    }
+}
+
+#[cfg(windows)]
+fn windows_path_commands() -> &'static [String] {
+    static CACHE: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| {
+        let mut cmds = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let Some(path_var) = std::env::var_os("PATH") else {
+            return cmds;
+        };
+        for dir in std::env::split_paths(&path_var) {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+                    continue;
+                };
+                if !matches!(
+                    ext.to_ascii_lowercase().as_str(),
+                    "exe" | "cmd" | "bat" | "com" | "ps1"
+                ) {
+                    continue;
+                }
+                let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                if stem.is_empty() {
+                    continue;
+                }
+                let key = stem.to_ascii_lowercase();
+                if seen.insert(key) {
+                    cmds.push(stem.to_owned());
+                    if cmds.len() >= 2000 {
+                        break;
+                    }
+                }
+            }
+            if cmds.len() >= 2000 {
+                break;
+            }
+        }
+        cmds.sort_by_key(|s| s.to_ascii_lowercase());
+        cmds
+    })
+}
+
+#[cfg(windows)]
+impl Renderer {
+    #[inline]
+    fn dock_byte_index(text: &str, char_idx: usize) -> usize {
+        text.char_indices()
+            .nth(char_idx)
+            .map_or(text.len(), |(byte_idx, _)| byte_idx)
+    }
+
+    fn dock_prev_word_cursor(text: &str, cursor: usize) -> usize {
+        let chars: Vec<char> = text.chars().take(cursor).collect();
+        let mut i = chars.len();
+        while i > 0 && chars[i - 1].is_whitespace() {
+            i -= 1;
+        }
+        while i > 0 && !chars[i - 1].is_whitespace() {
+            i -= 1;
+        }
+        i
+    }
+
+    fn dock_next_word_cursor(text: &str, cursor: usize) -> usize {
+        let chars: Vec<char> = text.chars().collect();
+        let mut i = cursor.min(chars.len());
+        while i < chars.len() && chars[i].is_whitespace() {
+            i += 1;
+        }
+        while i < chars.len() && !chars[i].is_whitespace() {
+            i += 1;
+        }
+        i
+    }
+
+    fn active_local_suggestion(&self) -> Option<String> {
+        if let Some(s) = self
+            .session
+            .as_ref()
+            .and_then(|s| s.edit_line())
+            .map(|l| l.suggestion())
+            .filter(|s| !s.is_empty())
+        {
+            return Some(s.to_owned());
+        }
+        (!self.native_suggestion.is_empty()).then(|| self.native_suggestion.to_owned())
+    }
+
+    fn apply_dock_replacement(&mut self, start_char: usize, end_char: usize, replacement: &str) {
+        let start = Self::dock_byte_index(&self.local_dock_buf, start_char);
+        let end = Self::dock_byte_index(&self.local_dock_buf, end_char);
+        self.local_dock_buf.replace_range(start..end, replacement);
+        self.local_dock_cursor = start_char + replacement.chars().count();
+    }
+
+    fn sync_local_dock_to_session(&mut self, now: f64) {
+        self.clear_selection(now);
+        self.scroll_to_bottom(now);
+        let history_suffix = mt_core::completion::history_suggestion(
+            &self.local_dock_buf,
+            self.local_dock_cursor,
+            &self.local_dock_history,
+        )
+        .unwrap_or("")
+        .to_owned();
+        if history_suffix.is_empty() {
+            self.native_suggestion =
+                mt_core::inline_suffix(&self.local_dock_buf, self.local_dock_cursor).unwrap_or("");
+        } else {
+            self.native_suggestion = "";
+        }
+        if let Some(session) = &mut self.session {
+            session.set_local_edit_line(
+                &self.local_dock_buf,
+                self.local_dock_cursor,
+                &history_suffix,
+            );
+        }
+        self.chrome_dirty = true;
+        self.cursor.note_keystroke(now);
+        self.pacer.note_activity(now);
+    }
+
+    #[must_use]
+    pub fn local_dock_enabled(&self) -> bool {
+        self.local_dock_enabled
+    }
+
+    /// Whether Windows' local Input Field currently owns typed/line-editing input.
+    #[must_use]
+    pub fn local_dock_active(&self) -> bool {
+        if !self.local_dock_enabled || self.overlay.kind() != overlay::Kind::None {
+            return false;
+        }
+        let Some(session) = &self.session else {
+            return false;
+        };
+        !session.is_alternate_screen()
+            && !session.child_exited
+            && session.semantic_phase() != SemanticPhase::Output
+    }
+
+    /// Switches between Metalterm's GPU Input Field and normal terminal prompting live.
+    pub fn set_local_dock_enabled(&mut self, enabled: bool, now: f64) {
+        self.local_dock_enabled = enabled;
+        self.local_dock_tab = None;
+        if let Some(session) = &mut self.session {
+            session.set_feed_bottom_anchor(enabled);
+            if enabled {
+                let suggestion = mt_core::completion::history_suggestion(
+                    &self.local_dock_buf,
+                    self.local_dock_cursor,
+                    &self.local_dock_history,
+                )
+                .unwrap_or("");
+                session.set_local_edit_line(
+                    &self.local_dock_buf,
+                    self.local_dock_cursor,
+                    suggestion,
+                );
+            } else {
+                self.local_dock_buf.clear();
+                self.local_dock_cursor = 0;
+                self.local_dock_history_idx = None;
+                self.local_dock_draft.clear();
+                session.clear_local_edit_line();
+            }
+        } else if !enabled {
+            self.local_dock_buf.clear();
+            self.local_dock_cursor = 0;
+            self.local_dock_history_idx = None;
+            self.local_dock_draft.clear();
+        }
+        self.dock_startup = if enabled {
+            DockStartupState::Active
+        } else {
+            DockStartupState::Hidden
+        };
+        if self.geometry_ready {
+            self.rewrapped |= self.sync_chrome();
+            self.flush_pty_resize();
+        }
+        self.chrome_dirty = true;
+        self.grid_dirty = true;
+        self.mark_dirty();
+        self.pacer.wake_once(now);
+    }
+
+    /// Inserts printable/pasted single-line text at the local Input Field caret.
+    pub fn local_dock_insert(&mut self, text: &str, now: f64) {
+        let cleaned: String = text.chars().filter(|&ch| ch != '\r' && ch != '\n').collect();
+        if cleaned.is_empty() {
+            return;
+        }
+        self.local_dock_tab = None;
+        let byte_idx = Self::dock_byte_index(&self.local_dock_buf, self.local_dock_cursor);
+        self.local_dock_buf.insert_str(byte_idx, &cleaned);
+        self.local_dock_cursor += cleaned.chars().count();
+        self.local_dock_history_idx = None;
+        self.input_typed.arm(now);
+        self.sync_local_dock_to_session(now);
+    }
+
+    /// Handles editing, navigation, history, and submit keys for Windows' local Input Field.
+    /// Returns `true` if consumed locally; `false` delegates the raw key to ConPTY.
+    pub fn local_dock_key(
+        &mut self,
+        vk: u16,
+        ctrl: bool,
+        shift: bool,
+        alt: bool,
+        now: f64,
+    ) -> bool {
+        const VK_BACK: u16 = 0x08;
+        const VK_TAB: u16 = 0x09;
+        const VK_RETURN: u16 = 0x0D;
+        const VK_ESCAPE: u16 = 0x1B;
+        const VK_END: u16 = 0x23;
+        const VK_HOME: u16 = 0x24;
+        const VK_LEFT: u16 = 0x25;
+        const VK_UP: u16 = 0x26;
+        const VK_RIGHT: u16 = 0x27;
+        const VK_DOWN: u16 = 0x28;
+        const VK_DELETE: u16 = 0x2E;
+
+        if vk != VK_TAB && vk != VK_ESCAPE {
+            self.local_dock_tab = None;
+        }
+
+        if alt && !ctrl {
+            return match vk {
+                VK_RIGHT => {
+                    let len = self.local_dock_buf.chars().count();
+                    if self.local_dock_cursor == len
+                        && let Some(suffix) = self.active_local_suggestion()
+                    {
+                        let word = mt_core::completion::accept_next_word(&suffix);
+                        self.local_dock_buf.push_str(word);
+                        self.local_dock_cursor = self.local_dock_buf.chars().count();
+                        self.local_dock_history_idx = None;
+                    } else {
+                        self.local_dock_cursor =
+                            Self::dock_next_word_cursor(&self.local_dock_buf, self.local_dock_cursor);
+                    }
+                    self.sync_local_dock_to_session(now);
+                    true
+                }
+                VK_LEFT => {
+                    self.local_dock_cursor =
+                        Self::dock_prev_word_cursor(&self.local_dock_buf, self.local_dock_cursor);
+                    self.sync_local_dock_to_session(now);
+                    true
+                }
+                _ => false,
+            };
+        }
+        if alt {
+            return false;
+        }
+
+        if ctrl {
+            match vk {
+                // Ctrl+D / Ctrl+Z always go directly to ConPTY (EOF / suspend).
+                0x44 | 0x5A => return false,
+                // Ctrl+C clears typed dock text; empty dock passes `\x03` to child.
+                0x43 => {
+                    if self.local_dock_buf.is_empty() {
+                        return false;
+                    }
+                    self.local_dock_buf.clear();
+                    self.local_dock_cursor = 0;
+                    self.local_dock_history_idx = None;
+                    self.input_decay.arm(now);
+                    self.sync_local_dock_to_session(now);
+                    return true;
+                }
+                // Ctrl+A / Ctrl+E
+                0x41 => {
+                    self.local_dock_cursor = 0;
+                    self.sync_local_dock_to_session(now);
+                    return true;
+                }
+                0x45 => {
+                    let len = self.local_dock_buf.chars().count();
+                    if self.local_dock_cursor == len
+                        && let Some(suffix) = self.active_local_suggestion()
+                    {
+                        self.local_dock_buf.push_str(&suffix);
+                        self.local_dock_history_idx = None;
+                    }
+                    self.local_dock_cursor = self.local_dock_buf.chars().count();
+                    self.sync_local_dock_to_session(now);
+                    return true;
+                }
+                // Ctrl+U / Ctrl+K
+                0x55 => {
+                    let end = Self::dock_byte_index(&self.local_dock_buf, self.local_dock_cursor);
+                    if end > 0 {
+                        self.local_dock_buf.drain(..end);
+                        self.local_dock_cursor = 0;
+                        self.local_dock_history_idx = None;
+                        self.input_decay.arm(now);
+                        self.sync_local_dock_to_session(now);
+                    }
+                    return true;
+                }
+                0x4B => {
+                    let start = Self::dock_byte_index(&self.local_dock_buf, self.local_dock_cursor);
+                    if start < self.local_dock_buf.len() {
+                        self.local_dock_buf.truncate(start);
+                        self.local_dock_history_idx = None;
+                        self.input_decay.arm(now);
+                        self.sync_local_dock_to_session(now);
+                    }
+                    return true;
+                }
+                // Ctrl+W / Ctrl+Backspace: delete previous word.
+                0x57 | VK_BACK => {
+                    if self.local_dock_cursor > 0 {
+                        let new_cur =
+                            Self::dock_prev_word_cursor(&self.local_dock_buf, self.local_dock_cursor);
+                        let start = Self::dock_byte_index(&self.local_dock_buf, new_cur);
+                        let end =
+                            Self::dock_byte_index(&self.local_dock_buf, self.local_dock_cursor);
+                        self.local_dock_buf.drain(start..end);
+                        self.local_dock_cursor = new_cur;
+                        self.local_dock_history_idx = None;
+                        self.input_decay.arm(now);
+                        self.sync_local_dock_to_session(now);
+                    }
+                    return true;
+                }
+                VK_LEFT => {
+                    self.local_dock_cursor =
+                        Self::dock_prev_word_cursor(&self.local_dock_buf, self.local_dock_cursor);
+                    self.sync_local_dock_to_session(now);
+                    return true;
+                }
+                VK_RIGHT => {
+                    let len = self.local_dock_buf.chars().count();
+                    if self.local_dock_cursor == len
+                        && let Some(suffix) = self.active_local_suggestion()
+                    {
+                        let word = mt_core::completion::accept_next_word(&suffix);
+                        self.local_dock_buf.push_str(word);
+                        self.local_dock_cursor = self.local_dock_buf.chars().count();
+                        self.local_dock_history_idx = None;
+                    } else {
+                        self.local_dock_cursor =
+                            Self::dock_next_word_cursor(&self.local_dock_buf, self.local_dock_cursor);
+                    }
+                    self.sync_local_dock_to_session(now);
+                    return true;
+                }
+                _ => return false,
+            }
+        }
+
+        match vk {
+            VK_RETURN => {
+                let cmd = std::mem::take(&mut self.local_dock_buf);
+                self.local_dock_cursor = 0;
+                self.local_dock_history_idx = None;
+                self.local_dock_draft.clear();
+                self.local_dock_tab = None;
+                if !cmd.trim().is_empty() && !cmd.starts_with(' ') {
+                    push_dedup_history(&mut self.local_dock_history, &cmd);
+                    append_windows_dock_history(&cmd);
+                }
+                self.sync_local_dock_to_session(now);
+                let mut payload = cmd.into_bytes();
+                payload.push(b'\r');
+                self.send_input(&payload, now, false);
+                true
+            }
+            VK_BACK => {
+                if self.local_dock_cursor > 0 {
+                    let start =
+                        Self::dock_byte_index(&self.local_dock_buf, self.local_dock_cursor - 1);
+                    let end = Self::dock_byte_index(&self.local_dock_buf, self.local_dock_cursor);
+                    self.local_dock_buf.drain(start..end);
+                    self.local_dock_cursor -= 1;
+                    self.local_dock_history_idx = None;
+                    self.input_decay.arm(now);
+                    self.sync_local_dock_to_session(now);
+                }
+                true
+            }
+            VK_DELETE => {
+                let len = self.local_dock_buf.chars().count();
+                if self.local_dock_cursor < len {
+                    let start = Self::dock_byte_index(&self.local_dock_buf, self.local_dock_cursor);
+                    let end =
+                        Self::dock_byte_index(&self.local_dock_buf, self.local_dock_cursor + 1);
+                    self.local_dock_buf.drain(start..end);
+                    self.local_dock_history_idx = None;
+                    self.input_decay.arm(now);
+                    self.sync_local_dock_to_session(now);
+                }
+                true
+            }
+            VK_LEFT => {
+                self.local_dock_cursor = self.local_dock_cursor.saturating_sub(1);
+                self.sync_local_dock_to_session(now);
+                true
+            }
+            VK_RIGHT => {
+                let len = self.local_dock_buf.chars().count();
+                if self.local_dock_cursor == len
+                    && let Some(suffix) = self.active_local_suggestion()
+                {
+                    self.local_dock_buf.push_str(&suffix);
+                    self.local_dock_cursor = self.local_dock_buf.chars().count();
+                    self.local_dock_history_idx = None;
+                    self.sync_local_dock_to_session(now);
+                } else {
+                    self.local_dock_cursor = (self.local_dock_cursor + 1).min(len);
+                    self.sync_local_dock_to_session(now);
+                }
+                true
+            }
+            VK_HOME => {
+                self.local_dock_cursor = 0;
+                self.sync_local_dock_to_session(now);
+                true
+            }
+            VK_END => {
+                let len = self.local_dock_buf.chars().count();
+                if self.local_dock_cursor == len
+                    && let Some(suffix) = self.active_local_suggestion()
+                {
+                    self.local_dock_buf.push_str(&suffix);
+                    self.local_dock_history_idx = None;
+                }
+                self.local_dock_cursor = self.local_dock_buf.chars().count();
+                self.sync_local_dock_to_session(now);
+                true
+            }
+            VK_UP => {
+                if self.local_dock_history.is_empty() {
+                    return true;
+                }
+                let start = match self.local_dock_history_idx {
+                    None => {
+                        self.local_dock_draft = self.local_dock_buf.clone();
+                        self.local_dock_history.len()
+                    }
+                    Some(0) => return true,
+                    Some(i) => i,
+                };
+                if let Some(found) = (0..start)
+                    .rev()
+                    .find(|&i| self.local_dock_history[i].starts_with(&self.local_dock_draft))
+                {
+                    self.local_dock_history_idx = Some(found);
+                    self.local_dock_buf = self.local_dock_history[found].clone();
+                    self.local_dock_cursor = self.local_dock_buf.chars().count();
+                    self.sync_local_dock_to_session(now);
+                }
+                true
+            }
+            VK_DOWN => {
+                let Some(cur_idx) = self.local_dock_history_idx else {
+                    return true;
+                };
+                if let Some(found) = ((cur_idx + 1)..self.local_dock_history.len())
+                    .find(|&i| self.local_dock_history[i].starts_with(&self.local_dock_draft))
+                {
+                    self.local_dock_history_idx = Some(found);
+                    self.local_dock_buf = self.local_dock_history[found].clone();
+                } else {
+                    self.local_dock_history_idx = None;
+                    self.local_dock_buf = std::mem::take(&mut self.local_dock_draft);
+                }
+                self.local_dock_cursor = self.local_dock_buf.chars().count();
+                self.sync_local_dock_to_session(now);
+                true
+            }
+            VK_TAB => {
+                if let Some(mut cycle) = self.local_dock_tab.take() {
+                    let count = cycle.candidates.len();
+                    if count > 0 {
+                        cycle.index = if shift {
+                            (cycle.index + count - 1) % count
+                        } else {
+                            (cycle.index + 1) % count
+                        };
+                        let replacement = cycle.candidates[cycle.index].clone();
+                        self.local_dock_buf = cycle.original_buf.clone();
+                        self.apply_dock_replacement(
+                            cycle.replace_start,
+                            cycle.original_cursor,
+                            &replacement,
+                        );
+                        self.local_dock_history_idx = None;
+                        self.local_dock_tab = Some(cycle);
+                        self.sync_local_dock_to_session(now);
+                        return true;
+                    }
+                }
+
+                let cwd = self.session.as_ref().and_then(|s| s.local_cwd());
+                if let Some((start, end, candidates)) = mt_core::completion::tab_complete_candidates(
+                    &self.local_dock_buf,
+                    self.local_dock_cursor,
+                    cwd,
+                    windows_path_commands(),
+                ) {
+                    if candidates.len() == 1 {
+                        let mut replacement = candidates[0].clone();
+                        let at_end = end == self.local_dock_buf.chars().count();
+                        let ends_dir = replacement
+                            .trim_end_matches('"')
+                            .ends_with(['/', '\\']);
+                        if at_end && !ends_dir {
+                            replacement.push(' ');
+                        }
+                        self.apply_dock_replacement(start, end, &replacement);
+                    } else {
+                        let original_buf = self.local_dock_buf.clone();
+                        let original_cursor = end;
+                        let index = if shift { candidates.len() - 1 } else { 0 };
+                        let replacement = candidates[index].clone();
+                        self.apply_dock_replacement(start, end, &replacement);
+                        self.local_dock_tab = Some(LocalTabCycle {
+                            original_buf,
+                            original_cursor,
+                            replace_start: start,
+                            candidates,
+                            index,
+                        });
+                    }
+                    self.local_dock_history_idx = None;
+                    self.sync_local_dock_to_session(now);
+                    return true;
+                }
+
+                let len = self.local_dock_buf.chars().count();
+                if self.local_dock_cursor == len
+                    && let Some(suffix) = self.active_local_suggestion()
+                {
+                    self.local_dock_buf.push_str(&suffix);
+                    self.local_dock_cursor = self.local_dock_buf.chars().count();
+                    self.local_dock_history_idx = None;
+                    self.sync_local_dock_to_session(now);
+                    true
+                } else {
+                    !self.local_dock_buf.is_empty()
+                }
+            }
+            VK_ESCAPE => {
+                if let Some(cycle) = self.local_dock_tab.take() {
+                    self.local_dock_buf = cycle.original_buf;
+                    self.local_dock_cursor = cycle.original_cursor;
+                    self.sync_local_dock_to_session(now);
+                } else if !self.local_dock_buf.is_empty() {
+                    self.local_dock_buf.clear();
+                    self.local_dock_cursor = 0;
+                    self.local_dock_history_idx = None;
+                    self.input_decay.arm(now);
+                    self.sync_local_dock_to_session(now);
+                }
+                true
+            }
+            _ => false,
+        }
     }
 }
 

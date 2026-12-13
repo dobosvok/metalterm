@@ -139,6 +139,17 @@ pub(super) fn note_initial_session_spawn_completed() {
     condition.notify_all();
 }
 
+#[cfg(not(target_os = "macos"))]
+static MAIN_THREAD_DISPATCHER: std::sync::OnceLock<fn(Box<dyn FnOnce() + Send + 'static>)> =
+    std::sync::OnceLock::new();
+
+/// Registers the shell's main-thread callback dispatcher for non-macOS hosts
+/// (e.g. Win32 `PostMessageW` in `mt-shell`).
+#[cfg(not(target_os = "macos"))]
+pub fn set_main_thread_dispatcher(dispatcher: fn(Box<dyn FnOnce() + Send + 'static>)) {
+    let _ = MAIN_THREAD_DISPATCHER.set(dispatcher);
+}
+
 #[derive(Default)]
 pub(super) struct PendingSessionCompletion {
     completed: std::sync::atomic::AtomicBool,
@@ -153,6 +164,7 @@ impl PendingSessionCompletion {
         }
     }
 
+    #[cfg(target_os = "macos")]
     pub(super) fn schedule(callback: PendingSessionCallback) {
         let Some(run_loop) = objc2_core_foundation::CFRunLoop::main() else {
             dispatch2::DispatchQueue::main().exec_async(move || Self::invoke(callback));
@@ -182,6 +194,15 @@ impl PendingSessionCompletion {
         // `perform_block` schedules but deliberately does not wake the loop. Do both so a
         // completed shell is adopted now, not on the next 8–16 ms display turn.
         run_loop.wake_up();
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub(super) fn schedule(callback: PendingSessionCallback) {
+        if let Some(dispatch) = MAIN_THREAD_DISPATCHER.get() {
+            dispatch(Box::new(move || Self::invoke(callback)));
+        } else {
+            Self::invoke(callback);
+        }
     }
 
     pub(super) fn invoke(callback: PendingSessionCallback) {

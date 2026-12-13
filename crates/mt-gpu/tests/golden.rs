@@ -1,3 +1,5 @@
+#![cfg(target_os = "macos")]
+
 //! Golden-frame tests. One per render pass, drawn in isolation with no compositing, so
 //! a failure points at exactly one pipeline.
 //!

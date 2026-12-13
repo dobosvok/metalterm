@@ -232,6 +232,34 @@ impl Renderer {
             scroll_rebuilds: 0,
             queue_high_water: 0,
             parse_ms: 0.0,
+            #[cfg(windows)]
+            local_dock_enabled: true,
+            #[cfg(windows)]
+            local_dock_buf: String::new(),
+            #[cfg(windows)]
+            local_dock_cursor: 0,
+            #[cfg(windows)]
+            local_dock_history: super::session::load_windows_dock_history(),
+            #[cfg(windows)]
+            local_dock_history_idx: None,
+            #[cfg(windows)]
+            local_dock_draft: String::new(),
+            #[cfg(windows)]
+            local_dock_tab: None,
+            #[cfg(windows)]
+            win_tabs: Vec::new(),
+            #[cfg(windows)]
+            win_tabs_visible: true,
+            #[cfg(windows)]
+            win_tab_hover: None,
+            #[cfg(windows)]
+            win_tab_motion: WinTabMotion::default(),
+            #[cfg(windows)]
+            win_popup: None,
+            #[cfg(windows)]
+            win_caption_hover: None,
+            #[cfg(windows)]
+            win_maximized: false,
         };
         // The file is the source of truth, so it is read before the
         // first frame rather than layered on top of one.
@@ -262,6 +290,8 @@ impl Renderer {
 
     /// `⌘⇧P` and `⌘,`. Both are toggles, and opening one while the other is up is a swap.
     pub fn toggle_overlay(&mut self, kind: overlay::Kind, now: f64) {
+        #[cfg(windows)]
+        self.close_win_popup(now);
         let find_was_open = self.overlay.kind() == overlay::Kind::Find && self.overlay.has_focus();
         self.overlay.toggle(kind);
         if find_was_open && !self.overlay.has_focus() {
@@ -810,13 +840,16 @@ impl Renderer {
                 // phase, and enabling installs the first scheduled transition.
                 self.pacer.note_activity(self.clock.now());
             }
+            Field::InputDock => {
+                #[cfg(windows)]
+                self.set_local_dock_enabled(value.as_bool().unwrap_or(true), self.clock.now());
+            }
             // `Apply::Respawn`, deliberately empty here: the shell, its input-surface
             // integration, startup command and initial directory are all decided at the
             // next fork. Written out rather than folded into a `_` arm — the match is
             // exhaustive on purpose (D-11), so adding a setting forces this decision
             // instead of skipping it.
             Field::ShellCommand
-            | Field::InputDock
             | Field::ShellWorkingDirectory
             | Field::ShellStartupCommand => {}
             // AppKit owns keyboard-layout translation. `TerminalView` reads these rows

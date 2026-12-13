@@ -43,6 +43,10 @@ pub use mt_core::{Button, MouseEvent, MouseModifiers};
 pub use overlay::{Key, KeyOutcome, Kind as OverlayKind, Mods, Overlay, ShellAction};
 #[cfg(debug_assertions)]
 pub use renderer::InitialSessionSpawnGate;
+#[cfg(not(target_os = "macos"))]
+pub use renderer::set_main_thread_dispatcher;
+#[cfg(windows)]
+pub use renderer::{WinCaptionButton, WinPopupItem, WinTabHit, WinTabItem};
 pub use renderer::{
     HeaderInsets, PendingSession, Present, PromptClickCandidate, Renderer, RendererError,
     ResizeState, SecondaryClickAction, SelectionMove, TabActivity, TabActivitySnapshot, rgb_bytes,

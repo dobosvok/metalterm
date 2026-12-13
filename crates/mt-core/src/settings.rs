@@ -536,7 +536,7 @@ impl Field {
             // Window opacity historically covered the whole window. Keep that behavior
             // as the default while allowing the two chrome bands to opt out explicitly.
             Self::TransparentBars => Value::Bool(true),
-            Self::WindowAlwaysShowTabs => Value::Bool(false),
+            Self::WindowAlwaysShowTabs => Value::Bool(cfg!(windows)),
             // State restoration is opt-in: no archive, callback or window identifier is
             // active until the user asks macOS to reopen terminal windows after login.
             Self::WindowRestoreWindows => Value::Bool(false),
@@ -1607,11 +1607,19 @@ pub fn thousands(value: i64) -> String {
     if value < 0 { format!("-{out}") } else { out }
 }
 
-/// `$XDG_CONFIG_HOME/metalterm`, or `~/.config/metalterm`.
+/// `$XDG_CONFIG_HOME/metalterm`, `%APPDATA%\metalterm` (Windows), or `~/.config/metalterm`.
 #[must_use]
 pub fn config_dir() -> Option<PathBuf> {
     if let Some(base) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
         return Some(PathBuf::from(base).join("metalterm"));
+    }
+    #[cfg(windows)]
+    if let Some(appdata) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(appdata).join("metalterm"));
+    }
+    #[cfg(windows)]
+    if let Some(profile) = std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(profile).join(".config").join("metalterm"));
     }
     let home = std::env::var_os("HOME").filter(|v| !v.is_empty())?;
     Some(PathBuf::from(home).join(".config").join("metalterm"))

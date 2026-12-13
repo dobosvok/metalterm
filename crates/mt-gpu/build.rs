@@ -32,10 +32,21 @@ fn main() {
     let out = PathBuf::from(env::var("OUT_DIR").unwrap());
     let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let shader_dir = manifest.join("../../shaders").canonicalize().unwrap();
+    let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
 
     println!("cargo:rerun-if-changed={}", shader_dir.display());
 
-    let mut sources: Vec<PathBuf> = fs::read_dir(&shader_dir)
+    if target_os == "macos" {
+        compile_metal(&out, &shader_dir);
+    } else if target_os == "windows" {
+        watch_hlsl(&shader_dir);
+    }
+
+    bake_tiles(&out);
+}
+
+fn compile_metal(out: &std::path::Path, shader_dir: &std::path::Path) {
+    let mut sources: Vec<PathBuf> = fs::read_dir(shader_dir)
         .expect("shaders/ missing")
         .filter_map(Result::ok)
         .map(|e| e.path())
@@ -72,8 +83,22 @@ fn main() {
     run(cmd, "linking default.metallib");
 
     println!("cargo:rustc-env=MT_METALLIB={}", lib.display());
+}
 
-    bake_tiles(&out);
+fn watch_hlsl(shader_dir: &std::path::Path) {
+    let hlsl_dir = shader_dir.join("hlsl");
+    println!("cargo:rerun-if-changed={}", hlsl_dir.display());
+    if let Ok(entries) = fs::read_dir(&hlsl_dir) {
+        for entry in entries.filter_map(Result::ok) {
+            let path = entry.path();
+            if path
+                .extension()
+                .is_some_and(|e| e == "hlsl" || e == "hlsli")
+            {
+                println!("cargo:rerun-if-changed={}", path.display());
+            }
+        }
+    }
 }
 
 /// The design's sixteen turbulence tiles plus its blue-noise dither tile,

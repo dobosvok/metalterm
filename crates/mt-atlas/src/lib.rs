@@ -1,5 +1,4 @@
-//! Glyph rasterization and atlas packing: CoreText → R8 coverage, shelf packer, glyph
-//! table. CoreText only — no Metal, no AppKit.
+//! Glyph rasterization and atlas packing.
 
 pub mod atlas;
 pub mod boxdraw;

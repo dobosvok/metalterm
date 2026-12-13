@@ -114,6 +114,21 @@ impl EditLine {
         self.suggestion_scratch = decoded_suggestion;
         changed
     }
+
+    /// Replaces the buffer directly from host-owned local dock state on Windows.
+    #[cfg(windows)]
+    pub fn set_plain(&mut self, text: &str, cursor: usize, suggestion: &str) -> bool {
+        let cursor = cursor.min(text.chars().count());
+        let changed = self.text != text || self.cursor != cursor || self.suggestion != suggestion;
+        if changed {
+            self.text.clear();
+            self.text.push_str(text);
+            self.cursor = cursor;
+            self.suggestion.clear();
+            self.suggestion.push_str(suggestion);
+        }
+        changed
+    }
 }
 
 /// Reverses the shell's escaping. An unrecognised escape keeps both of its characters

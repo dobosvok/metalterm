@@ -626,6 +626,7 @@ fn a_session_starts_its_shell_where_it_was_told_to() {
 
 /// The whole reason `child_status` is not the `i32` `waitpid` handed back: stored
 /// raw and printed, `exit 1` reads "exit 256".
+#[cfg(unix)]
 #[test]
 fn a_wait_status_decodes_to_the_code_the_shell_actually_passed_to_exit() {
     for code in [0u8, 1, 2, 42, 127, 255] {
@@ -640,6 +641,7 @@ fn a_wait_status_decodes_to_the_code_the_shell_actually_passed_to_exit() {
 
 /// A shell killed by a signal must not read as an exit code — `SIGSEGV` is 11, and
 /// `exit 11` is a different thing that happened.
+#[cfg(unix)]
 #[test]
 fn a_signalled_child_decodes_to_its_signal_and_not_to_an_exit_code() {
     for sig in [libc::SIGHUP, libc::SIGINT, libc::SIGKILL, libc::SIGSEGV] {
@@ -699,6 +701,7 @@ fn the_exit_code_survives_the_readers_eof_winning_the_race() {
 
 /// A shell killed outright must read as a signal, not as an exit code — and the
 /// buffer it was showing has to survive it.
+#[cfg(unix)]
 #[test]
 fn a_killed_shell_reports_its_signal_and_keeps_the_buffer() {
     let mut s = Session::spawn(size()).expect("could not spawn a session");
@@ -724,6 +727,7 @@ fn a_killed_shell_reports_its_signal_and_keeps_the_buffer() {
 
 /// §1 keeps the *buffer* visible. A full-screen program killed before it could
 /// restore the primary screen would otherwise leave its own corpse in the way.
+#[cfg(unix)]
 #[test]
 fn a_child_killed_on_the_alternate_screen_leaves_it_on_the_way_out() {
     let mut s = Session::spawn(size()).expect("could not spawn a session");
@@ -768,6 +772,7 @@ fn a_child_killed_on_the_alternate_screen_leaves_it_on_the_way_out() {
 ///
 /// A real child, because the property belongs to the writer thread and the pty
 /// between it and the process, and there is nothing to fake.
+#[cfg(unix)]
 #[test]
 fn a_stopped_child_cannot_grow_the_write_queue_past_its_cap() {
     let mut s = Session::spawn(size()).expect("could not spawn a session");
@@ -908,6 +913,7 @@ fn row_of(s: &Session, needle: &str) -> Option<u16> {
 /// deny process listing even though the child and `SIGSTOP` are both working. A
 /// `WUNTRACED` wait consumes only the stop notification, not the child itself; the
 /// session can still reap its eventual exit through the ordinary path.
+#[cfg(unix)]
 fn wait_until_stopped(pid: libc::pid_t, timeout: Duration) -> bool {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
@@ -936,6 +942,7 @@ fn wait_until_stopped(pid: libc::pid_t, timeout: Duration) -> bool {
 /// (`^U` is the canonical KILL) empties the queue outright. So this is complete
 /// lines, each one the shell's null command with filler for arguments, which cost
 /// nothing when the shell finally does read them.
+#[cfg(unix)]
 fn lines_a_stopped_shell_cannot_swallow(bytes: usize) -> Vec<u8> {
     let mut out = Vec::with_capacity(bytes);
     while out.len() < bytes {
@@ -954,6 +961,7 @@ fn lines_a_stopped_shell_cannot_swallow(bytes: usize) -> Vec<u8> {
 /// The write runs on a scoped thread only so that a regression *fails* here instead
 /// of hanging the suite for good; the assertion is about the call returning promptly,
 /// not about which thread makes it.
+#[cfg(unix)]
 #[test]
 fn a_write_does_not_wait_for_a_child_that_stopped_reading() {
     let mut s = Session::spawn(size()).expect("could not spawn a session");
@@ -1006,6 +1014,7 @@ fn a_write_does_not_wait_for_a_child_that_stopped_reading() {
 
 /// Handing the bytes to a queue must not lose them or shuffle them: everything
 /// written while the child was stopped arrives, in the order it was written.
+#[cfg(unix)]
 #[test]
 fn queued_writes_reach_the_child_in_order_once_it_resumes() {
     let mut s = Session::spawn(size()).expect("could not spawn a session");
@@ -1056,6 +1065,7 @@ fn queued_writes_reach_the_child_in_order_once_it_resumes() {
 ///
 /// `shutdown` runs on its own thread so a regression is an assertion rather than a
 /// suite that never finishes.
+#[cfg(unix)]
 #[test]
 fn shutdown_does_not_wait_on_a_writer_feeding_a_stopped_child() {
     let mut s = Session::spawn(size()).expect("could not spawn a session");
@@ -1115,6 +1125,7 @@ fn shutdown_does_not_wait_on_a_writer_feeding_a_stopped_child() {
 }
 
 /// A pid is alive if it exists and is not a zombie.
+#[cfg(unix)]
 fn is_alive(pid: libc::pid_t) -> bool {
     // SAFETY: signal 0 only probes for existence.
     if unsafe { libc::kill(pid, 0) } != 0 {
@@ -1135,6 +1146,7 @@ fn is_alive(pid: libc::pid_t) -> bool {
 }
 
 /// Closing a session must take the shell with it and leave no zombie.
+#[cfg(unix)]
 #[test]
 fn shutdown_kills_the_child_and_reaps_it() {
     let mut s = Session::spawn(size()).expect("could not spawn a session");
@@ -1178,6 +1190,7 @@ fn shutdown_is_idempotent() {
     s.shutdown();
 }
 
+#[cfg(unix)]
 #[test]
 fn dropping_a_session_takes_the_shell_with_it() {
     let pid = {

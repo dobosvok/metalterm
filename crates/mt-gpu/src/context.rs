@@ -22,17 +22,35 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
+#[cfg(target_os = "macos")]
 use objc2::rc::Retained;
+#[cfg(target_os = "macos")]
 use objc2::runtime::ProtocolObject;
+#[cfg(target_os = "macos")]
 use objc2_metal::{MTLPixelFormat, MTLRenderPipelineState, MTLTexture};
+
+#[cfg(windows)]
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 
 use mt_atlas::{Atlas, FontSet};
 
 use crate::gpu::{Gpu, GpuError};
 use crate::renderer::RendererError;
 
+#[cfg(target_os = "macos")]
+pub type PixelFormat = MTLPixelFormat;
+#[cfg(windows)]
+pub type PixelFormat = DXGI_FORMAT;
+
+#[cfg(target_os = "macos")]
 type Pipeline = Retained<ProtocolObject<dyn MTLRenderPipelineState>>;
+#[cfg(windows)]
+type Pipeline = crate::gpu::Pipeline;
+
+#[cfg(target_os = "macos")]
 type Texture = Retained<ProtocolObject<dyn MTLTexture>>;
+#[cfg(windows)]
+type Texture = crate::gpu::Texture2d;
 
 /// An atlas several terminals draw from. The CPU side of the same texture.
 pub type SharedAtlas = Rc<RefCell<Atlas>>;
@@ -69,7 +87,7 @@ pub struct Pipelines {
 }
 
 impl Pipelines {
-    pub fn new(gpu: &Gpu, format: MTLPixelFormat) -> Result<Self, GpuError> {
+    pub fn new(gpu: &Gpu, format: PixelFormat) -> Result<Self, GpuError> {
         // Backgrounds blend over the clear; glyphs blend over the backgrounds. Both
         // premultiplied.
         Ok(Self {
@@ -231,7 +249,7 @@ impl AtlasKey {
 pub struct GpuContext {
     pub gpu: Gpu,
     pub pipelines: Pipelines,
-    pub format: MTLPixelFormat,
+    pub format: PixelFormat,
     /// One set of material noise tiles for the whole process — the same sharing
     /// the glyph atlas gets, and for the same reason: a second tab must cost its buffers
     /// and nothing else. 620 KiB, once.
@@ -240,7 +258,7 @@ pub struct GpuContext {
 }
 
 impl GpuContext {
-    pub fn new(format: MTLPixelFormat) -> Result<Rc<Self>, GpuError> {
+    pub fn new(format: PixelFormat) -> Result<Rc<Self>, GpuError> {
         let gpu = Gpu::new()?;
         let pipelines = Pipelines::new(&gpu, format)?;
         let tiles = crate::substrate::MaterialTiles::new(&gpu)?;
@@ -393,11 +411,17 @@ mod tests {
             Rc::ptr_eq(&first.atlas, &second.atlas),
             "the two terminals got different atlases"
         );
+        #[cfg(target_os = "macos")]
         assert!(
             std::ptr::eq(
                 Retained::as_ptr(&first.texture).cast::<u8>(),
                 Retained::as_ptr(&second.texture).cast::<u8>(),
             ),
+            "the two terminals got different textures"
+        );
+        #[cfg(windows)]
+        assert!(
+            first.texture.texture == second.texture.texture,
             "the two terminals got different textures"
         );
     }

@@ -38,6 +38,8 @@ pub use mouse::{Button, MouseEvent, MouseModifiers, Tracking};
 pub use pty::{
     Pty, ShellSettings, WinSize, input_dock_expected, set_shell_settings, shell_settings_declared,
 };
+#[cfg(windows)]
+pub use pty::{WindowsShellProfile, available_windows_shells};
 pub use reflow::ReflowMap;
 pub use restoration_surface::RestorationSurface;
 pub use screen::{

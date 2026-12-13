@@ -468,6 +468,26 @@ impl Term {
         self.state.edit_line.as_ref()
     }
 
+    /// Updates the local Windows input-dock buffer and bumps its revision when changed.
+    #[cfg(windows)]
+    pub fn set_local_edit_line(&mut self, text: &str, cursor: usize, suggestion: &str) {
+        let created = self.state.edit_line.is_none();
+        let changed = self
+            .state
+            .edit_line
+            .get_or_insert_default()
+            .set_plain(text, cursor, suggestion);
+        if created || changed {
+            self.state.edit_line_revision = self.state.edit_line_revision.wrapping_add(1);
+        }
+    }
+
+    /// Clears the local Windows input-dock buffer so normal grid prompting takes over.
+    #[cfg(windows)]
+    pub fn clear_local_edit_line(&mut self) {
+        self.state.forget_edit_line();
+    }
+
     /// Whether a full-screen program has taken the terminal over.
     ///
     /// The alternate screen is what `nvim`, `htop` and `less` switch to, and it means the

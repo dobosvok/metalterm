@@ -21,7 +21,9 @@
 //! Injections in `apply_scroll`'s `lines_changed`, both red in all ten cells:
 //! `|| self.scroll.feed_is_animating()` (80/40 … 103/50) and `= true` (~1,250).
 
-use super::feed::{FeedProbe, FrameCost};
+use super::feed::FeedProbe;
+#[cfg(target_os = "macos")]
+use super::feed::FrameCost;
 use super::*;
 
 /// 30 lines plus the prompt exceeds `FEED_SMOOTH_LINES`: the degraded catch-up boundary.
@@ -146,6 +148,7 @@ fn a_lift_rebuilds_the_grid_per_line_it_crosses_not_per_frame() {
     );
 }
 
+#[cfg(target_os = "macos")]
 #[derive(Clone, Copy)]
 struct FrameTime {
     poll_ms: f64,
@@ -154,6 +157,7 @@ struct FrameTime {
     gpu_ms: Option<f64>,
 }
 
+#[cfg(target_os = "macos")]
 impl FrameTime {
     fn cpu_ms(self) -> f64 {
         self.poll_ms + self.prepare_ms + self.encode_ms
@@ -161,14 +165,17 @@ impl FrameTime {
 }
 
 /// One 120 Hz frame.
+#[cfg(target_os = "macos")]
 const BUDGET_MS: f64 = 1000.0 / 120.0;
 
+#[cfg(target_os = "macos")]
 fn percentile(sorted: &[f64], p: f64) -> f64 {
     let rank = ((p * sorted.len() as f64).ceil() as usize).clamp(1, sorted.len());
     sorted[rank - 1]
 }
 
 /// Encodes every frame into a headless layer (as `tests/whole_frame.rs`) and times lift frames.
+#[cfg(target_os = "macos")]
 fn attach_drawable(probe: &mut FeedProbe) -> std::rc::Rc<std::cell::RefCell<Vec<FrameTime>>> {
     use objc2_foundation::NSSize;
     use objc2_quartz_core::CAMetalLayer;
@@ -205,6 +212,7 @@ fn attach_drawable(probe: &mut FeedProbe) -> std::rc::Rc<std::cell::RefCell<Vec<
     samples
 }
 
+#[cfg(target_os = "macos")]
 fn report_times(scenario: &str, lines: usize, samples: &[FrameTime]) {
     if samples.is_empty() {
         println!("{scenario} | {lines:2} | no lift frames");
@@ -250,6 +258,7 @@ fn report_times(scenario: &str, lines: usize, samples: &[FrameTime]) {
 /// | full 8   | 0.02–0.17 | 0.69 | 0.82 | 0.12 | 1.13 | 1.51 | 0 |
 /// | full 20  | 0.02–0.18 | 1.42 | 0.40 | 0.12 | 3.46 | 0.44 | 0 |
 /// | full 30  | 0.05–0.19 | 0.80 | 0.33 | 0.06–0.12 | 2.57 | 1.18 | 0 |
+#[cfg(target_os = "macos")]
 #[test]
 #[ignore = "diagnostic; prints timings"]
 fn probe_lift_frame_time() {

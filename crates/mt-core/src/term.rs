@@ -62,17 +62,32 @@ fn osc_host_is_local(host: &str) -> bool {
     static HOSTNAME: OnceLock<Option<String>> = OnceLock::new();
     let Some(local) = HOSTNAME
         .get_or_init(|| {
-            let mut bytes = [0u8; 256];
-            // SAFETY: `bytes` is writable for the exact length passed. POSIX permits a
-            // non-NUL-terminated result when it fills the buffer, which the length scan
-            // below handles.
-            (unsafe { libc::gethostname(bytes.as_mut_ptr().cast(), bytes.len()) } == 0).then(|| {
-                let len = bytes
-                    .iter()
-                    .position(|byte| *byte == 0)
-                    .unwrap_or(bytes.len());
-                String::from_utf8_lossy(&bytes[..len]).into_owned()
-            })
+            #[cfg(unix)]
+            {
+                let mut bytes = [0u8; 256];
+                // SAFETY: `bytes` is writable for the exact length passed. POSIX permits a
+                // non-NUL-terminated result when it fills the buffer, which the length scan
+                // below handles.
+                (unsafe { libc::gethostname(bytes.as_mut_ptr().cast(), bytes.len()) } == 0).then(
+                    || {
+                        let len = bytes
+                            .iter()
+                            .position(|byte| *byte == 0)
+                            .unwrap_or(bytes.len());
+                        String::from_utf8_lossy(&bytes[..len]).into_owned()
+                    },
+                )
+            }
+            #[cfg(windows)]
+            {
+                std::env::var("COMPUTERNAME")
+                    .ok()
+                    .filter(|s| !s.is_empty())
+            }
+            #[cfg(not(any(unix, windows)))]
+            {
+                None
+            }
         })
         .as_deref()
         .map(|name| name.trim_end_matches('.'))

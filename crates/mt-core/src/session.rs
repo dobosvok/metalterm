@@ -51,6 +51,23 @@ pub fn main_thread_shutdowns_for_test() -> usize {
     MAIN_THREAD_SHUTDOWNS.load(Ordering::Relaxed)
 }
 
+#[cfg(windows)]
+static OUTPUT_WAKE_HOOK: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
+/// Registers a Windows main-loop wakeup callback invoked whenever PTY output or EOF arrives.
+#[cfg(windows)]
+pub fn set_output_wake_hook(hook: fn()) {
+    let _ = OUTPUT_WAKE_HOOK.set(hook);
+}
+
+#[cfg(windows)]
+#[inline]
+fn notify_output_wake() {
+    if let Some(hook) = OUTPUT_WAKE_HOOK.get() {
+        hook();
+    }
+}
+
 /// Prompt-end marker emitted by every shipped shell integration.
 ///
 /// The startup reader watches it only when tracing is enabled. That observation happens
@@ -140,6 +157,7 @@ pub enum CloseRisk {
 impl ChildExit {
     /// Decodes `waitpid`'s status word. Pure, so the whole table is testable without a
     /// child: POSIX fixes the encoding, and `libc`'s macros are `const fn`s over it.
+    #[cfg(unix)]
     #[must_use]
     pub fn from_wait_status(status: i32) -> Self {
         if libc::WIFSIGNALED(status) {
@@ -151,6 +169,19 @@ impl ChildExit {
         }
     }
 
+    /// Decodes a Windows process exit code from `GetExitCodeProcess`.
+    #[cfg(windows)]
+    #[must_use]
+    pub fn from_wait_status(status: i32) -> Self {
+        let code = status as u32;
+        if (code & 0xC000_0000) == 0xC000_0000 {
+            Self::Signalled(status)
+        } else {
+            #[allow(clippy::cast_possible_truncation)]
+            Self::Exited((code & 0xFF) as u8)
+        }
+    }
+
     /// The signal's name, when it has one worth spelling out.
     ///
     /// Lives here rather than beside the footer that renders it because it is the same
@@ -158,6 +189,7 @@ impl ChildExit {
     /// crate, which has no other use for it. A number tells the user nothing; `SIGSEGV`
     /// tells them the shell crashed, which is the whole reason §1's footer beats a
     /// window that has closed.
+    #[cfg(unix)]
     #[must_use]
     pub fn signal_name(self) -> Option<&'static str> {
         let Self::Signalled(sig) = self else {
@@ -175,6 +207,22 @@ impl ChildExit {
             libc::SIGSEGV => "SIGSEGV",
             libc::SIGPIPE => "SIGPIPE",
             libc::SIGTERM => "SIGTERM",
+            _ => return None,
+        })
+    }
+
+    #[cfg(windows)]
+    #[must_use]
+    pub fn signal_name(self) -> Option<&'static str> {
+        let Self::Signalled(sig) = self else {
+            return None;
+        };
+        Some(match sig as u32 {
+            0xC000_0005 => "STATUS_ACCESS_VIOLATION",
+            0xC000_001D => "STATUS_ILLEGAL_INSTRUCTION",
+            0xC000_0094 => "STATUS_INTEGER_DIVIDE_BY_ZERO",
+            0xC000_00FD => "STATUS_STACK_OVERFLOW",
+            0xC000_013A => "STATUS_CONTROL_C_EXIT",
             _ => return None,
         })
     }
@@ -247,6 +295,7 @@ pub struct Session {
     writer: Option<JoinHandle<()>>,
     /// Diagnostic A/B switch. Read once at spawn so ordinary writes never query the
     /// process environment on their latency-sensitive path.
+    #[cfg_attr(not(unix), allow(dead_code))]
     direct_write_enabled: bool,
     /// Reused across frames so a busy terminal does not allocate per update.
     parse_buf: Vec<u8>,
@@ -316,6 +365,19 @@ impl Session {
         Self::spawn_with_pty(size, theme, pty, startup_trace_started)
     }
 
+    #[cfg(windows)]
+    pub fn spawn_with_shell(
+        size: WinSize,
+        theme: Theme,
+        cwd: Option<&Path>,
+        shell_override: Option<&std::ffi::OsStr>,
+    ) -> io::Result<Self> {
+        let startup_trace_started =
+            std::env::var_os("MT_STARTUP_TRACE").map(|_| std::time::Instant::now());
+        let pty = Pty::spawn_with_shell(size, theme, cwd, None, shell_override)?;
+        Self::spawn_with_pty(size, theme, pty, startup_trace_started)
+    }
+
     /// A real PTY and I/O-thread session backed by an inert child. Unlike a user's shell,
     /// `/bin/cat` produces no startup prompt or OSC sequence, so probe bytes are the only
     /// bytes which can enter the parser. The explicit executable also avoids mutating the
@@ -333,7 +395,7 @@ impl Session {
         pty: Pty,
         startup_trace_started: Option<std::time::Instant>,
     ) -> io::Result<Self> {
-        let latency_session_id = pty.child_pid() as latency::SessionId;
+        let latency_session_id = pty.session_id() as latency::SessionId;
         let term = product_term(size, theme);
         let queue = Arc::new((Mutex::new(Queue::default()), Condvar::new()));
         let write_queue = Arc::new((Mutex::new(WriteQueue::default()), Condvar::new()));
@@ -341,10 +403,10 @@ impl Session {
         let pending = Arc::new(AtomicBool::new(false));
         let queue_high_water = Arc::new(AtomicUsize::new(0));
 
-        // The reader gets its **own** duplicate of the master fd rather than a share of
+        // The reader gets its **own** duplicate of the master handle rather than a share of
         // the `Pty`. Sharing kept the `Pty` alive for as long as the thread blocked in
         // `read()`, so its cleanup never ran and the shell outlived its window.
-        let reader_fd = pty.dup_master()?;
+        let reader_handle = pty.dup_reader()?;
         let reader = {
             let queue = Arc::clone(&queue);
             let stopping = Arc::clone(&stopping);
@@ -353,8 +415,7 @@ impl Session {
             std::thread::Builder::new()
                 .name("mt-pty-read".into())
                 .spawn(move || {
-                    use std::os::fd::AsRawFd;
-                    let fd = reader_fd;
+                    let reader = reader_handle;
                     let mut buf = vec![0u8; READ_CHUNK];
                     // Make the ordinary path one permanently-false branch per read, with
                     // no environment lookup or pattern scan after construction.
@@ -365,7 +426,7 @@ impl Session {
                         if stopping.load(Ordering::Acquire) {
                             break;
                         }
-                        match Pty::wait_readable(fd.as_raw_fd(), 50) {
+                        match reader.wait_readable(50) {
                             Ok(false) => continue,
                             Ok(true) => {}
                             Err(_) => break,
@@ -373,7 +434,7 @@ impl Session {
                         if stopping.load(Ordering::Acquire) {
                             break;
                         }
-                        let n = match Pty::read_fd(fd.as_raw_fd(), &mut buf) {
+                        let n = match reader.read(&mut buf) {
                             Ok(n) if n > 0 => n,
                             // Readable, then nothing there: on a non-blocking master that
                             // is "not yet", and only `Ok(0)` is the child closing the
@@ -423,11 +484,16 @@ impl Session {
                         q.bytes.extend(&buf[..n]);
                         queue_high_water.fetch_max(q.bytes.len(), Ordering::Relaxed);
                         pending.store(true, Ordering::Release);
+                        drop(q);
+                        #[cfg(windows)]
+                        notify_output_wake();
                     }
                     let (lock, _) = &*queue;
                     if let Ok(mut q) = lock.lock() {
                         q.finished = true;
                     }
+                    #[cfg(windows)]
+                    notify_output_wake();
                 })?
         };
 
@@ -437,15 +503,14 @@ impl Session {
         // reads, and a child that has stopped reading — suspended, hung, blocked on
         // something of its own — never does. On the main thread that is not one slow tab,
         // it is every window in the process.
-        let writer_fd = pty.dup_master()?;
+        let writer_handle = pty.dup_writer()?;
         let writer = {
             let queue = Arc::clone(&write_queue);
             let stopping = Arc::clone(&stopping);
             std::thread::Builder::new()
                 .name("mt-pty-write".into())
                 .spawn(move || {
-                    use std::os::fd::AsRawFd;
-                    let fd = writer_fd;
+                    let writer = writer_handle;
                     // Reused, so a session that types for hours allocates once.
                     let mut chunk: Vec<u8> = Vec::new();
                     'sending: loop {
@@ -473,13 +538,13 @@ impl Session {
                             if stopping.load(Ordering::Acquire) {
                                 break 'sending;
                             }
-                            match Pty::wait_writable(fd.as_raw_fd(), 50) {
+                            match writer.wait_writable(50) {
                                 Ok(false) => continue,
                                 Ok(true) => {}
                                 Err(_) => break 'sending,
                             }
                             latency::mark_pty_write_started(latency_session_id);
-                            match Pty::write_fd(fd.as_raw_fd(), rest) {
+                            match writer.write(rest) {
                                 Ok(0) => {
                                     latency::cancel_unwritten(latency_session_id);
                                     break 'sending;
@@ -525,7 +590,8 @@ impl Session {
             queue_high_water,
             reader: Some(reader),
             writer: Some(writer),
-            direct_write_enabled: std::env::var_os("MT_DISABLE_DIRECT_PTY_WRITE").is_none(),
+            direct_write_enabled: cfg!(unix)
+                && std::env::var_os("MT_DISABLE_DIRECT_PTY_WRITE").is_none(),
             parse_buf: Vec::with_capacity(READ_CHUNK),
             title_revision: 0,
             semantic_revision: 0,
@@ -721,7 +787,7 @@ impl Session {
     /// a name to return. Not for a per-frame path.
     #[must_use]
     pub fn foreground_process_name(&self) -> Option<String> {
-        crate::pty::foreground_process_name(self.pty.raw_fd())
+        self.pty.foreground_process_name_for_session()
     }
 
     /// The close-time risk for this session.
@@ -733,7 +799,7 @@ impl Session {
         if self.child_exited {
             return CloseRisk::Safe;
         }
-        match crate::pty::foreground_process(self.pty.raw_fd(), self.pty.child_pid()) {
+        match self.pty.foreground_process_for_session() {
             crate::pty::ForegroundProcess::Shell => CloseRisk::Safe,
             crate::pty::ForegroundProcess::Command(name) => CloseRisk::Running(name),
             crate::pty::ForegroundProcess::Unknown => CloseRisk::UnknownAlive,
@@ -752,13 +818,7 @@ impl Session {
     /// asked before losing work.
     #[must_use]
     pub fn has_foreground_command(&self) -> bool {
-        let fd = self.pty.raw_fd();
-        if fd < 0 {
-            return false;
-        }
-        // SAFETY: reading the foreground process group of an fd this session owns.
-        let pgrp = unsafe { libc::tcgetpgrp(fd) };
-        pgrp > 0 && pgrp != self.pty.child_pid()
+        self.pty.has_foreground_command()
     }
 
     /// Whether the pty's foreground program has taken character-at-a-time input for
@@ -780,24 +840,7 @@ impl Session {
     /// enough for a pump-rate caller that gates it, not for a per-frame path.
     #[must_use]
     pub fn foreground_reads_raw_input(&self) -> bool {
-        let fd = self.pty.raw_fd();
-        if fd < 0 {
-            return false;
-        }
-        // SAFETY: reading the foreground process group of an fd this session owns.
-        let pgrp = unsafe { libc::tcgetpgrp(fd) };
-        if pgrp <= 0 || pgrp == self.pty.child_pid() {
-            return false;
-        }
-        let mut modes = std::mem::MaybeUninit::<libc::termios>::uninit();
-        // SAFETY: `modes` is a valid out-pointer; the struct is read only after the
-        // call reports it was filled in.
-        if unsafe { libc::tcgetattr(fd, modes.as_mut_ptr()) } != 0 {
-            return false;
-        }
-        // SAFETY: tcgetattr returned 0, so the struct is initialized.
-        let modes = unsafe { modes.assume_init() };
-        modes.c_lflag & libc::ICANON == 0
+        self.pty.foreground_reads_raw_input()
     }
 
     /// Whether this pump is the one that first saw the child go, and the moment to put
@@ -854,7 +897,7 @@ impl Session {
             return;
         }
         // SAFETY: `pthread_main_np` only reads the calling thread's identity.
-        #[cfg(debug_assertions)]
+        #[cfg(all(debug_assertions, target_os = "macos"))]
         if unsafe { libc::pthread_main_np() } == 1 {
             MAIN_THREAD_SHUTDOWNS.fetch_add(1, Ordering::Relaxed);
         }
@@ -891,7 +934,7 @@ impl Session {
 
         // The group, not just the shell: `forkpty` gave it its own session, so a
         // pipeline it started has children that would otherwise be orphaned.
-        self.pty.signal_group(libc::SIGHUP);
+        self.pty.terminate_graceful();
 
         // The child dying closes the slave, which is what returns EOF to the reader.
         // Escalate *before* joining: a login shell may ignore SIGHUP, and joining a
@@ -905,7 +948,7 @@ impl Session {
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
         if !gone {
-            self.pty.signal_group(libc::SIGKILL);
+            self.pty.terminate_force();
             self.pty.reap();
         }
     }
@@ -927,7 +970,7 @@ impl Session {
     /// Stable identity for the lifetime of this PTY, used only to keep the opt-in latency
     /// probe from attributing another pane's reader, parser, or frame to this input.
     pub fn latency_session_id(&self) -> latency::SessionId {
-        self.pty.child_pid() as latency::SessionId
+        self.pty.session_id() as latency::SessionId
     }
 
     /// Hands input to the child without ever waiting for it.
@@ -979,6 +1022,7 @@ impl Session {
         // to the one- to four-byte writes produced by ordinary typing. Hold the queue lock
         // across it: `active == false` then remains a stable proof that no older bytes can
         // be drained concurrently and overtaken.
+        #[cfg(unix)]
         if self.direct_write_enabled && !q.active && q.bytes.is_empty() {
             if let Some(session_id) = latency_session_id {
                 latency::mark_pty_path(session_id, PtyWritePath::Direct);
@@ -1011,6 +1055,13 @@ impl Session {
                 }
             }
         } else {
+            if queue_was_idle && let Some(session_id) = latency_session_id {
+                latency::mark_pty_path(session_id, PtyWritePath::Queued);
+            }
+            q.bytes.extend(bytes);
+        }
+        #[cfg(not(unix))]
+        {
             if queue_was_idle && let Some(session_id) = latency_session_id {
                 latency::mark_pty_path(session_id, PtyWritePath::Queued);
             }
@@ -1465,6 +1516,25 @@ impl Session {
     /// Bumped whenever [`Self::edit_line`] changes, so a redraw can be gated on it.
     pub fn edit_line_revision(&self) -> u64 {
         self.term.edit_line_revision()
+    }
+
+    /// Updates the host-owned Windows input-dock line buffer.
+    #[cfg(windows)]
+    pub fn set_local_edit_line(&mut self, text: &str, cursor: usize, suggestion: &str) {
+        self.term.set_local_edit_line(text, cursor, suggestion);
+    }
+
+    /// Clears the host-owned Windows input-dock line buffer.
+    #[cfg(windows)]
+    pub fn clear_local_edit_line(&mut self) {
+        self.term.clear_local_edit_line();
+    }
+
+    /// Updates whether the Windows input dock anchors the feed and owns line-editing.
+    #[cfg(windows)]
+    pub fn set_feed_bottom_anchor(&mut self, enabled: bool) {
+        self.pty.set_feed_bottom_anchor(enabled);
+        self.pty.set_expects_edit_line(enabled);
     }
 
     /// Python virtual-environment label last reported by shell integration.

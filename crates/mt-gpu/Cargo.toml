@@ -10,15 +10,28 @@ default = []
 agent-bridge = []
 
 [dependencies]
-block2 = { workspace = true }
-dispatch2 = { workspace = true }
 mt-atlas = { workspace = true }
 mt-core = { workspace = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = { workspace = true }
+dispatch2 = { workspace = true }
 objc2 = { workspace = true }
 objc2-core-foundation = { workspace = true }
 objc2-foundation = { workspace = true }
 objc2-metal = { workspace = true }
 objc2-quartz-core = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Direct3D_Fxc",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+] }
+windows-core = { workspace = true }
 
 # Build-only: the noise generator runs in `build.rs` and none of it is linked into the
 # shipping binary — what ships is the baked blob it writes.

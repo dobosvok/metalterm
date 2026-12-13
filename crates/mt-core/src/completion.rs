@@ -699,6 +699,392 @@ fn minimum_inline_prefix(candidate: &str) -> usize {
     }
 }
 
+const MAX_SUGGESTION_BYTES: usize = 256;
+const MAX_TAB_CANDIDATES: usize = 128;
+const MAX_DIR_ENTRIES_SCAN: usize = 512;
+
+const BUILTIN_TAB_COMMANDS: &[&str] = &[
+    "cd",
+    "clear",
+    "cls",
+    "cmd",
+    "code",
+    "copy",
+    "cp",
+    "del",
+    "dir",
+    "echo",
+    "env",
+    "exit",
+    "export",
+    "help",
+    "ls",
+    "mkdir",
+    "move",
+    "mv",
+    "powershell",
+    "pwd",
+    "pwsh",
+    "rm",
+    "rmdir",
+    "set",
+    "type",
+    "where",
+    "which",
+    "wsl",
+];
+
+fn char_to_byte_index(text: &str, char_idx: usize) -> usize {
+    if char_idx == 0 {
+        return 0;
+    }
+    text.char_indices()
+        .nth(char_idx)
+        .map_or(text.len(), |(idx, _)| idx)
+}
+
+/// Returns the newest matching history suffix when the caret sits at end-of-line.
+///
+/// Mirrors the ZLE rule in `shell_integration.zsh`: empty lines, leading spaces,
+/// mid-line carets, and multiline buffers produce no history suggestion.
+#[must_use]
+pub fn history_suggestion<'a>(
+    text: &str,
+    cursor: usize,
+    history: &'a [String],
+) -> Option<&'a str> {
+    if text.is_empty()
+        || cursor != text.chars().count()
+        || text.starts_with(' ')
+        || text.contains('\n')
+    {
+        return None;
+    }
+    let suffix = history
+        .iter()
+        .rev()
+        .find_map(|entry| (entry.len() > text.len()).then(|| entry.strip_prefix(text)).flatten())?;
+    if suffix.len() <= MAX_SUGGESTION_BYTES {
+        return Some(suffix);
+    }
+    let mut end = MAX_SUGGESTION_BYTES;
+    while end > 0 && !suffix.is_char_boundary(end) {
+        end -= 1;
+    }
+    (end > 0).then_some(&suffix[..end])
+}
+
+/// Extracts the leading whitespace + next word from an autosuggestion suffix.
+#[must_use]
+pub fn accept_next_word(suffix: &str) -> &str {
+    let mut seen_word = false;
+    let mut end = suffix.len();
+    for (idx, ch) in suffix.char_indices() {
+        if ch.is_whitespace() {
+            if seen_word {
+                end = idx;
+                break;
+            }
+        } else {
+            seen_word = true;
+        }
+    }
+    &suffix[..end]
+}
+
+/// Returns `(replace_start_char, replace_end_char, candidates)` for `SPECS` subcommands.
+#[must_use]
+pub fn subcommand_candidates(text: &str, cursor: usize) -> Option<(usize, usize, Vec<String>)> {
+    let cursor = cursor.min(text.chars().count());
+    let before = &text[..char_to_byte_index(text, cursor)];
+    if before.trim_start().is_empty() {
+        return None;
+    }
+
+    let trailing_space = before.ends_with(char::is_whitespace);
+    let (token_start_byte, prefix, prior_slice) = if trailing_space {
+        (before.len(), "", before)
+    } else {
+        let start = before
+            .rfind(char::is_whitespace)
+            .map_or(0, |idx| idx + before[idx..].chars().next().map_or(1, char::len_utf8));
+        (start, &before[start..], &before[..start])
+    };
+
+    if !prefix.is_empty() && !prefix.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+        return None;
+    }
+
+    let prior: Vec<&str> = prior_slice.split_ascii_whitespace().collect();
+    if prior.is_empty() || prior.len() > 2 {
+        return None;
+    }
+
+    let cmd_name = prior[0]
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(prior[0])
+        .strip_suffix(".exe")
+        .or_else(|| {
+            prior[0]
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or(prior[0])
+                .strip_suffix(".EXE")
+        })
+        .unwrap_or(prior[0]);
+    let spec = SPECS
+        .iter()
+        .find(|spec| spec.command.eq_ignore_ascii_case(cmd_name))?;
+
+    let prefix_lower = prefix.to_ascii_lowercase();
+    let mut matches = Vec::new();
+    if prior.len() == 1 {
+        for &candidate in spec.candidates {
+            if candidate.to_ascii_lowercase().starts_with(&prefix_lower) {
+                matches.push(candidate.to_owned());
+                if matches.len() >= MAX_TAB_CANDIDATES {
+                    break;
+                }
+            }
+        }
+    } else {
+        let nested = spec
+            .nested
+            .iter()
+            .find(|n| n.parent.eq_ignore_ascii_case(prior[1]))?;
+        for candidate in nested.candidates.split_ascii_whitespace() {
+            if candidate.to_ascii_lowercase().starts_with(&prefix_lower) {
+                matches.push(candidate.to_owned());
+                if matches.len() >= MAX_TAB_CANDIDATES {
+                    break;
+                }
+            }
+        }
+    }
+
+    if matches.is_empty() {
+        return None;
+    }
+    let start_char = before[..token_start_byte].chars().count();
+    Some((start_char, cursor, matches))
+}
+
+fn active_token_span(before: &str) -> (usize, &str, bool, bool) {
+    let mut token_start = 0usize;
+    let mut in_token = false;
+    let mut in_quotes = false;
+    let mut word_count = 0usize;
+
+    for (idx, ch) in before.char_indices() {
+        if !in_token {
+            if ch.is_whitespace() {
+                continue;
+            }
+            in_token = true;
+            token_start = idx;
+            in_quotes = ch == '"';
+            word_count += 1;
+        } else if in_quotes {
+            if ch == '"' {
+                in_quotes = false;
+            }
+        } else if ch.is_whitespace() {
+            in_token = false;
+        }
+    }
+
+    if !in_token {
+        return (before.len(), "", word_count == 0, false);
+    }
+    let raw = &before[token_start..];
+    let has_open_quote = raw.starts_with('"');
+    let unquoted = raw.strip_prefix('"').unwrap_or(raw);
+    let unquoted = unquoted.strip_suffix('"').unwrap_or(unquoted);
+    (token_start, unquoted, word_count == 1, has_open_quote)
+}
+
+fn command_candidates(prefix: &str, path_commands: &[String]) -> Vec<String> {
+    let prefix_lower = prefix.to_ascii_lowercase();
+    let mut out = Vec::new();
+    let mut seen_lower = Vec::new();
+
+    let mut push_unique = |cand: &str| {
+        if out.len() >= MAX_TAB_CANDIDATES {
+            return;
+        }
+        let lower = cand.to_ascii_lowercase();
+        if !lower.starts_with(&prefix_lower) || seen_lower.iter().any(|s| s == &lower) {
+            return;
+        }
+        seen_lower.push(lower);
+        out.push(cand.to_owned());
+    };
+
+    for spec in SPECS {
+        push_unique(spec.command);
+    }
+    for &cmd in BUILTIN_TAB_COMMANDS {
+        push_unique(cmd);
+    }
+    for cmd in path_commands {
+        push_unique(cmd);
+    }
+
+    out.sort_by_key(|c| c.to_ascii_lowercase());
+    out
+}
+
+fn normalize_local_dir(raw: &str) -> Option<std::path::PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let bytes = trimmed.as_bytes();
+    let normalized = if bytes.len() >= 3 && bytes[0] == b'/' && bytes[1].is_ascii_alphabetic() && bytes[2] == b':' {
+        &trimmed[1..]
+    } else {
+        trimmed
+    };
+    let path = std::path::PathBuf::from(normalized);
+    path.is_dir().then_some(path)
+}
+
+fn home_dir_path() -> Option<std::path::PathBuf> {
+    std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+}
+
+fn fs_path_candidates(
+    token: &str,
+    had_open_quote: bool,
+    cwd: Option<&str>,
+) -> Vec<String> {
+    let base_cwd = cwd
+        .and_then(normalize_local_dir)
+        .or_else(|| std::env::current_dir().ok());
+
+    let (dir_prefix, leaf_prefix) = match token.rfind(['/', '\\']) {
+        Some(sep_idx) => (&token[..=sep_idx], &token[sep_idx + 1..]),
+        None => ("", token),
+    };
+
+    let search_dir = if dir_prefix.is_empty() {
+        if token == "~"
+            && let Some(home) = home_dir_path()
+        {
+            let sep = if cfg!(windows) { '\\' } else { '/' };
+            let _ = home;
+            return vec![format!("~{sep}")];
+        }
+        base_cwd
+    } else if dir_prefix == "~/" || dir_prefix == "~\\" {
+        home_dir_path()
+    } else if let Some(rest) = dir_prefix
+        .strip_prefix("~/")
+        .or_else(|| dir_prefix.strip_prefix("~\\"))
+    {
+        home_dir_path().map(|home| home.join(rest))
+    } else {
+        let p = std::path::Path::new(dir_prefix);
+        if p.is_absolute() {
+            Some(p.to_path_buf())
+        } else {
+            base_cwd.map(|base| base.join(p))
+        }
+    };
+
+    let Some(dir) = search_dir else {
+        return Vec::new();
+    };
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+
+    let default_sep = if dir_prefix.contains('/') {
+        '/'
+    } else if cfg!(windows) || dir_prefix.contains('\\') {
+        '\\'
+    } else {
+        '/'
+    };
+    let leaf_lower = leaf_prefix.to_ascii_lowercase();
+    let show_hidden = leaf_prefix.starts_with('.');
+
+    let mut items: Vec<(bool, String, String)> = Vec::new();
+    for entry in entries.take(MAX_DIR_ENTRIES_SCAN).flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !show_hidden && name.starts_with('.') {
+            continue;
+        }
+        let lower = name.to_ascii_lowercase();
+        if !lower.starts_with(&leaf_lower) {
+            continue;
+        }
+        let is_dir = entry.file_type().is_ok_and(|ft| ft.is_dir());
+        let mut combined = String::with_capacity(dir_prefix.len() + name.len() + 3);
+        combined.push_str(dir_prefix);
+        combined.push_str(&name);
+        if is_dir {
+            combined.push(default_sep);
+        }
+        let needs_quote = had_open_quote || combined.chars().any(char::is_whitespace);
+        let formatted = if needs_quote {
+            format!("\"{combined}\"")
+        } else {
+            combined
+        };
+        items.push((!is_dir, lower, formatted));
+        if items.len() >= MAX_TAB_CANDIDATES {
+            break;
+        }
+    }
+
+    items.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    items.into_iter().map(|(_, _, s)| s).collect()
+}
+
+/// Computes `Tab` completion replacement span and candidates for an edit-line buffer.
+///
+/// Order mirrors shell completion: known CLI subcommands first, command names when
+/// completing the first word, then working-directory / explicit filesystem paths.
+#[must_use]
+pub fn tab_complete_candidates(
+    text: &str,
+    cursor: usize,
+    cwd: Option<&str>,
+    path_commands: &[String],
+) -> Option<(usize, usize, Vec<String>)> {
+    let cursor = cursor.min(text.chars().count());
+    if text[..char_to_byte_index(text, cursor)].trim_start().is_empty() {
+        return None;
+    }
+    if let Some(sub) = subcommand_candidates(text, cursor) {
+        return Some(sub);
+    }
+
+    let before = &text[..char_to_byte_index(text, cursor)];
+    let (token_start_byte, token, is_first_token, had_open_quote) = active_token_span(before);
+    let start_char = before[..token_start_byte].chars().count();
+
+    if is_first_token
+        && !had_open_quote
+        && !token.is_empty()
+        && !token.starts_with('.')
+        && !token.contains(['/', '\\', ':'])
+    {
+        let cmds = command_candidates(token, path_commands);
+        if !cmds.is_empty() {
+            return Some((start_char, cursor, cmds));
+        }
+    }
+
+    let paths = fs_path_candidates(token, had_open_quote, cwd);
+    (!paths.is_empty()).then_some((start_char, cursor, paths))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -982,5 +1368,65 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn history_suggestion_matches_newest_entry_only_at_end_of_line() {
+        let history = vec![
+            "git status".to_owned(),
+            "git switch main".to_owned(),
+            " cargo test".to_owned(),
+        ];
+        assert_eq!(history_suggestion("git s", 5, &history), Some("witch main"));
+        assert_eq!(history_suggestion("git s", 3, &history), None);
+        assert_eq!(history_suggestion("", 0, &history), None);
+        assert_eq!(history_suggestion(" c", 2, &history), None);
+        assert_eq!(history_suggestion("git switch main", 15, &history), None);
+    }
+
+    #[test]
+    fn accept_next_word_consumes_leading_space_and_one_word() {
+        assert_eq!(accept_next_word(" --short --branch"), " --short");
+        assert_eq!(accept_next_word("atus --short"), "atus");
+        assert_eq!(accept_next_word("status"), "status");
+    }
+
+    #[test]
+    fn subcommand_candidates_complete_top_level_and_nested_specs() {
+        let (_, _, top) = subcommand_candidates("git st", 6).expect("git st candidates");
+        assert!(top.starts_with(&["status".to_owned(), "stash".to_owned()]));
+
+        let (start, end, nested) =
+            subcommand_candidates("git worktree ", 13).expect("git worktree nested");
+        assert_eq!((start, end), (13, 13));
+        assert!(nested.contains(&"list".to_owned()));
+        assert!(nested.contains(&"add".to_owned()));
+    }
+
+    #[test]
+    fn tab_complete_candidates_resolve_commands_and_filesystem_paths() {
+        let path_cmds = vec!["rustc".to_owned(), "ripgrep".to_owned()];
+        let (s, e, cmds) =
+            tab_complete_candidates("ru", 2, None, &path_cmds).expect("path command match");
+        assert_eq!((s, e), (0, 2));
+        assert_eq!(cmds, vec!["rustc".to_owned()]);
+
+        let temp_root = std::env::temp_dir().join(format!(
+            "metalterm_tab_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&temp_root);
+        std::fs::create_dir_all(temp_root.join("AlphaDir")).unwrap();
+        std::fs::write(temp_root.join("alpha file.txt"), b"x").unwrap();
+        let cwd = temp_root.to_string_lossy().into_owned();
+
+        let (ps, pe, paths) =
+            tab_complete_candidates("cd al", 5, Some(&cwd), &[]).expect("fs matches");
+        assert_eq!((ps, pe), (3, 5));
+        let expected_sep = if cfg!(windows) { '\\' } else { '/' };
+        assert_eq!(paths[0], format!("AlphaDir{expected_sep}"));
+        assert_eq!(paths[1], "\"alpha file.txt\"".to_owned());
+
+        let _ = std::fs::remove_dir_all(&temp_root);
     }
 }

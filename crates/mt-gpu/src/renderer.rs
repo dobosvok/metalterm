@@ -8,14 +8,21 @@
 use std::rc::Rc;
 use std::sync::OnceLock;
 
+#[cfg(target_os = "macos")]
 use objc2::rc::Retained;
+#[cfg(target_os = "macos")]
 use objc2::runtime::ProtocolObject;
+#[cfg(target_os = "macos")]
 use objc2_metal::{
     MTLClearColor, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue,
     MTLDrawable, MTLLoadAction, MTLRenderCommandEncoder, MTLRenderPassDescriptor, MTLScissorRect,
     MTLStoreAction,
 };
+#[cfg(target_os = "macos")]
 use objc2_quartz_core::CAMetalDrawable;
+
+#[cfg(windows)]
+use windows::Win32::Foundation::RECT;
 
 use mt_atlas::{Atlas, BLANK_INDEX, FontError, Style};
 use mt_core::{
@@ -71,12 +78,23 @@ fn srgb_to_linear_uncached(byte: u8) -> f64 {
     }
 }
 
-/// An integer Metal scissor wholly contained by the requested vertical band.
+#[cfg(target_os = "macos")]
+type ScissorRect = MTLScissorRect;
+#[cfg(windows)]
+type ScissorRect = RECT;
+
+#[cfg(target_os = "macos")]
+type InFlightFrame = Retained<ProtocolObject<dyn MTLCommandBuffer>>;
+#[cfg(windows)]
+type InFlightFrame = ();
+
+/// An integer scissor wholly contained by the requested vertical band.
 ///
 /// The inward rounding is deliberate: at fractional backing/UI scales, rounding the
 /// feed outward by one pixel lets animated terminal ink leak into the transparent
 /// input dock or titlebar.
-fn vertical_scissor(viewport: [f64; 2], top: f64, bottom: f64) -> MTLScissorRect {
+#[cfg(target_os = "macos")]
+fn vertical_scissor(viewport: [f64; 2], top: f64, bottom: f64) -> ScissorRect {
     let width = viewport[0].max(0.0).floor() as usize;
     let viewport_bottom = viewport[1].max(0.0).floor();
     let y = top.clamp(0.0, viewport_bottom).ceil();
@@ -89,7 +107,21 @@ fn vertical_scissor(viewport: [f64; 2], top: f64, bottom: f64) -> MTLScissorRect
     }
 }
 
-fn feed_scissor(layout: &GridLayout) -> MTLScissorRect {
+#[cfg(windows)]
+fn vertical_scissor(viewport: [f64; 2], top: f64, bottom: f64) -> ScissorRect {
+    let width = viewport[0].max(0.0).floor() as i32;
+    let viewport_bottom = viewport[1].max(0.0).floor();
+    let y = top.clamp(0.0, viewport_bottom).ceil();
+    let bottom = bottom.clamp(y, viewport_bottom).floor();
+    RECT {
+        left: 0,
+        top: y as i32,
+        right: width,
+        bottom: bottom.max(y) as i32,
+    }
+}
+
+fn feed_scissor(layout: &GridLayout) -> ScissorRect {
     let (top, bottom) = layout.feed_clip_band();
     vertical_scissor(layout.viewport, top, bottom)
 }
@@ -99,7 +131,7 @@ fn feed_scissor(layout: &GridLayout) -> MTLScissorRect {
 /// vertical cursor motion visible below the prompt row during resize and scroll
 /// animation. The dock owns a separate band, so its caret is clipped to that band
 /// instead.
-fn caret_scissor(layout: &GridLayout, dock_is_input: bool) -> MTLScissorRect {
+fn caret_scissor(layout: &GridLayout, dock_is_input: bool) -> ScissorRect {
     if dock_is_input {
         let (top, height) = layout.card_band();
         vertical_scissor(layout.viewport, top, top + height)
@@ -108,7 +140,7 @@ fn caret_scissor(layout: &GridLayout, dock_is_input: bool) -> MTLScissorRect {
     }
 }
 
-fn full_scissor(layout: &GridLayout) -> MTLScissorRect {
+fn full_scissor(layout: &GridLayout) -> ScissorRect {
     vertical_scissor(layout.viewport, 0.0, layout.viewport[1])
 }
 
@@ -283,6 +315,86 @@ pub enum TabActivity {
     Succeeded,
     Failed,
     Progress(ProgressReport),
+}
+
+/// One tab entry rendered in the Windows header strip.
+#[cfg(windows)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WinTabItem {
+    pub id: u64,
+    pub title: String,
+    pub active: bool,
+    pub activity: TabActivity,
+}
+
+/// Interactive hit target within the Windows header tab strip (device pixels).
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WinTabHit {
+    Tab(usize),
+    Close(usize),
+    NewTab,
+}
+
+/// Native-style Windows 11 caption button in the merged titlebar.
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WinCaptionButton {
+    Minimize,
+    Maximize,
+    Close,
+}
+
+#[cfg(windows)]
+#[derive(Clone, Debug)]
+struct WinClosingTab {
+    insert_idx: usize,
+    title: String,
+    was_active: bool,
+    start: f64,
+}
+
+#[cfg(windows)]
+#[derive(Clone, Debug, Default)]
+struct WinTabMotion {
+    opening: Vec<(u64, f64)>,
+    closing: Vec<WinClosingTab>,
+    indicator_from: Option<(f64, f64, f64)>,
+    plus_press_start: Option<f64>,
+}
+
+/// One item in a Windows GPU-rendered popover menu.
+#[cfg(windows)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WinPopupItem {
+    pub id: u32,
+    pub label: String,
+    pub shortcut: Option<String>,
+    pub enabled: bool,
+    pub separator_before: bool,
+    pub accent_dot: bool,
+}
+
+#[cfg(windows)]
+#[derive(Clone, Debug)]
+struct LocalTabCycle {
+    original_buf: String,
+    original_cursor: usize,
+    replace_start: usize,
+    candidates: Vec<String>,
+    index: usize,
+}
+
+#[cfg(windows)]
+#[derive(Clone, Debug)]
+struct WinPopupMenu {
+    title: Option<String>,
+    anchor: [f64; 2],
+    items: Vec<WinPopupItem>,
+    selected: Option<usize>,
+    width: f64,
+    opened_at: f64,
+    animating: bool,
 }
 
 /// One allocation-free activity edge. `revision` changes when the visible state changes
@@ -2067,7 +2179,7 @@ pub struct Renderer {
     /// The command buffer most recently submitted for each slot. Writing a slot waits
     /// on its previous frame, which is the design's frames-in-flight guarantee
     /// expressed with the objects we already hold rather than a semaphore and a block.
-    in_flight: Vec<Option<Retained<ProtocolObject<dyn MTLCommandBuffer>>>>,
+    in_flight: Vec<Option<InFlightFrame>>,
     dropped_drawables: u32,
     last_dirty_rows: u32,
     /// Full rebuilds `apply_scroll` has paid for; see `Renderer::scroll_rebuilds`. Debug only.
@@ -2075,6 +2187,34 @@ pub struct Renderer {
     scroll_rebuilds: u32,
     queue_high_water: u32,
     parse_ms: f64,
+    #[cfg(windows)]
+    local_dock_enabled: bool,
+    #[cfg(windows)]
+    local_dock_buf: String,
+    #[cfg(windows)]
+    local_dock_cursor: usize,
+    #[cfg(windows)]
+    local_dock_history: Vec<String>,
+    #[cfg(windows)]
+    local_dock_history_idx: Option<usize>,
+    #[cfg(windows)]
+    local_dock_draft: String,
+    #[cfg(windows)]
+    local_dock_tab: Option<LocalTabCycle>,
+    #[cfg(windows)]
+    win_tabs: Vec<WinTabItem>,
+    #[cfg(windows)]
+    win_tabs_visible: bool,
+    #[cfg(windows)]
+    win_tab_hover: Option<WinTabHit>,
+    #[cfg(windows)]
+    win_tab_motion: WinTabMotion,
+    #[cfg(windows)]
+    win_popup: Option<WinPopupMenu>,
+    #[cfg(windows)]
+    win_caption_hover: Option<WinCaptionButton>,
+    #[cfg(windows)]
+    win_maximized: bool,
 }
 
 /// Whether a bring-up flag already owns this setting, in which case the file does not.
@@ -2112,6 +2252,8 @@ mod setup;
 mod session;
 #[cfg(debug_assertions)]
 pub use session::InitialSessionSpawnGate;
+#[cfg(not(target_os = "macos"))]
+pub use session::set_main_thread_dispatcher;
 pub use session::PendingSession;
 
 #[path = "renderer/startup_dock.rs"]

@@ -6,9 +6,25 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
-libc = "0.2"
 unicode-width = "0.2.2"
 vte = { path = "../../vendor/vte" }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_IO",
+    "Win32_System_JobObjects",
+    "Win32_System_Pipes",
+    "Win32_System_ProcessStatus",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+] }
 
 # No dev-dependencies on purpose. The differential oracle used to live here and dragged
 # `rio-vt` into the workspace lockfile; it now sits in the excluded `crates/mt-oracle`, so

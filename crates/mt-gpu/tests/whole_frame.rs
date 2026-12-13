@@ -1,3 +1,5 @@
+#![cfg(target_os = "macos")]
+
 //! W9.4 / R9d-04 — the whole-frame golden: the one test that reads `encode_frame`'s own
 //! output rather than encoding passes itself.
 //!

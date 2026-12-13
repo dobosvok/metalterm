@@ -3,7 +3,8 @@
 use super::*;
 
 macro_rules! assert_same_metal_texture {
-    ($actual:expr, $expected:expr, $message:literal) => {
+    ($actual:expr, $expected:expr, $message:literal) => {{
+        #[cfg(target_os = "macos")]
         assert!(
             std::ptr::eq(
                 objc2::rc::Retained::as_ptr($actual).cast::<u8>(),
@@ -11,7 +12,9 @@ macro_rules! assert_same_metal_texture {
             ),
             $message
         );
-    };
+        #[cfg(windows)]
+        assert!($actual.texture == $expected.texture, $message);
+    }};
 }
 
 /// Headless builders legitimately have no Metal device. Once a device exists, every
@@ -1550,13 +1553,29 @@ fn ordinary_output_stands_the_dock_down_but_not_the_padding() {
     );
 }
 
+fn scissor_xywh(r: ScissorRect) -> (usize, usize, usize, usize) {
+    #[cfg(target_os = "macos")]
+    {
+        (r.x, r.y, r.width, r.height)
+    }
+    #[cfg(windows)]
+    {
+        (
+            r.left.max(0) as usize,
+            r.top.max(0) as usize,
+            (r.right - r.left).max(0) as usize,
+            (r.bottom - r.top).max(0) as usize,
+        )
+    }
+}
+
 #[test]
 fn feed_scissor_rounds_inward_and_never_reaches_chrome() {
-    let rect = vertical_scissor([1000.0, 601.0], 96.25, 503.75);
-    assert_eq!(rect.x, 0);
-    assert_eq!(rect.y, 97);
-    assert_eq!(rect.width, 1000);
-    assert_eq!(rect.height, 406);
+    let (x, y, width, height) = scissor_xywh(vertical_scissor([1000.0, 601.0], 96.25, 503.75));
+    assert_eq!(x, 0);
+    assert_eq!(y, 97);
+    assert_eq!(width, 1000);
+    assert_eq!(height, 406);
 }
 
 #[test]
@@ -1564,28 +1583,28 @@ fn the_grid_caret_stops_at_the_same_edge_as_the_prompt() {
     let a =
         mt_atlas::Atlas::new(mt_atlas::FontSet::new(15.0, 2.0).expect("no usable monospace font"));
     let layout = GridLayout::new(&a, 1200.0, 700.0);
-    let prompt = feed_scissor(&layout);
-    let caret = caret_scissor(&layout, false);
+    let prompt = scissor_xywh(feed_scissor(&layout));
+    let caret = scissor_xywh(caret_scissor(&layout, false));
 
     assert_eq!(
-        caret.x, prompt.x,
+        caret.0, prompt.0,
         "grid text and its caret must share one clip"
     );
     assert_eq!(
-        caret.y, prompt.y,
+        caret.1, prompt.1,
         "grid text and its caret must share one clip"
     );
     assert_eq!(
-        caret.width, prompt.width,
+        caret.2, prompt.2,
         "grid text and its caret must share one clip"
     );
     assert_eq!(
-        caret.height, prompt.height,
+        caret.3, prompt.3,
         "grid text and its caret must share one clip"
     );
     let (status_top, _) = layout.status_bar_band();
     assert!(
-        caret.y + caret.height <= status_top as usize,
+        caret.1 + caret.3 <= status_top as usize,
         "the caret clip reaches into the status bar"
     );
 }
@@ -1595,13 +1614,13 @@ fn the_dock_caret_cannot_cross_the_status_bar() {
     let a =
         mt_atlas::Atlas::new(mt_atlas::FontSet::new(15.0, 2.0).expect("no usable monospace font"));
     let layout = GridLayout::new(&a, 1200.0, 700.0);
-    let caret = caret_scissor(&layout, true);
+    let (_, y, _, height) = scissor_xywh(caret_scissor(&layout, true));
     let (card_top, card_height) = layout.card_band();
     let (status_top, _) = layout.status_bar_band();
 
-    assert_eq!(caret.y, card_top as usize);
-    assert_eq!(caret.y + caret.height, status_top as usize);
-    assert_eq!(caret.height, card_height as usize);
+    assert_eq!(y, card_top as usize);
+    assert_eq!(y + height, status_top as usize);
+    assert_eq!(height, card_height as usize);
 }
 
 #[test]

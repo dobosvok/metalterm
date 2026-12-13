@@ -3,6 +3,7 @@ use super::*;
 impl Renderer {
     /// Encodes and presents one already-prepared frame. `now` is the display link's
     /// timestamp, and `cpu_start` came from [`Self::prepare_frame`].
+    #[cfg(target_os = "macos")]
     pub fn encode_frame(
         &mut self,
         now: f64,
@@ -294,6 +295,228 @@ impl Renderer {
             drawable.present();
         }
         self.in_flight[slot] = Some(cb);
+        self.frame_index += 1;
+
+        let (atlas_occupancy, atlas_evictions) = {
+            let atlas = self.atlas();
+            (atlas.occupancy(), atlas.pack_failures())
+        };
+        self.hud.push(FrameStats {
+            cpu_ms: cpu_start.elapsed().as_secs_f64() * 1000.0,
+            gpu_ms,
+            instances: self.cells.len() as u32,
+            draw_calls,
+            bytes_uploaded: self.text.bytes_uploaded(),
+            dirty_rows: self.last_dirty_rows,
+            particles: self.decay.particles().len().min(u32::MAX as usize) as u32,
+            queue_high_water: self.queue_high_water,
+            parse_ms: self.parse_ms,
+            atlas_occupancy,
+            atlas_evictions,
+            dropped_drawables: self.dropped_drawables,
+        });
+    }
+
+    /// Encodes and presents one already-prepared frame via Direct3D 11 on Windows.
+    #[cfg(windows)]
+    pub fn encode_frame(
+        &mut self,
+        now: f64,
+        cpu_start: std::time::Instant,
+        drawable: &crate::gpu::D3d11Drawable,
+        present: Present,
+    ) {
+        use windows::Win32::Graphics::Direct3D11::D3D11_VIEWPORT;
+        use windows::Win32::Graphics::Dxgi::DXGI_PRESENT;
+
+        let slot = self.frame_index % FRAMES_IN_FLIGHT;
+        debug_assert!(
+            self.in_flight[slot].is_none(),
+            "encode_frame without prepare_frame: slot {slot} is still in flight"
+        );
+        self.wait_for_slot(slot);
+
+        let gpu_ms = self.timers[slot].last_ms();
+
+        let uploads = self.atlas_mut().take_uploads();
+        let colour_uploads = self.atlas_mut().take_colour_uploads();
+        let needs_clear = self.atlas_handle.take_clear();
+        if needs_clear {
+            clear_atlas(&self.ctx.gpu, &self.text.atlas_texture);
+            if let Some(page) = self.atlas_handle.colour() {
+                crate::text::clear_colour_page(&self.ctx.gpu, &page);
+            }
+        }
+        if !uploads.is_empty() {
+            self.text
+                .upload_atlas_for_slot(&self.ctx.gpu, slot, &uploads);
+        }
+        if !colour_uploads.is_empty() {
+            let size = self.atlas().colour_page_size();
+            let page = self.atlas_handle.colour_or_open(&self.ctx.gpu, size);
+            if page.is_some() && self.text.colour_texture.is_none() {
+                self.text.set_colour_texture(page);
+            }
+            self.text
+                .upload_colour_for_slot(&self.ctx.gpu, slot, &colour_uploads);
+        }
+
+        let viewport = D3D11_VIEWPORT {
+            TopLeftX: 0.0,
+            TopLeftY: 0.0,
+            Width: drawable.width as f32,
+            Height: drawable.height as f32,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        };
+        let uniforms = self.uniforms();
+        {
+            let ctx = &self.ctx.gpu.context;
+            unsafe {
+                ctx.OMSetRenderTargets(Some(&[Some(drawable.rtv.clone())]), None);
+                ctx.RSSetViewports(Some(&[viewport]));
+                ctx.RSSetScissorRects(Some(&[full_scissor(&self.layout)]));
+                ctx.RSSetState(&self.ctx.gpu.rasterizer);
+                ctx.OMSetDepthStencilState(&self.ctx.gpu.depth_stencil, 0);
+            }
+            {
+                let [r, g, b, a] = self.clear_color_rgba();
+                unsafe {
+                    ctx.ClearRenderTargetView(
+                        &drawable.rtv,
+                        &[r as f32, g as f32, b as f32, a as f32],
+                    );
+                }
+            }
+            self.timers[slot].begin(ctx);
+        }
+
+        let mut substrate_draws = 0u32;
+        if let Some(material) = self.theme.material {
+            let su = self.substrate.uniforms(
+                material,
+                [
+                    (self.layout.viewport[0] / self.layout.scale) as f32,
+                    (self.layout.viewport[1] / self.layout.scale) as f32,
+                ],
+                self.layout.scale as f32,
+                &self.theme,
+                self.chrome_bands(),
+                (self.window_opacity as f32, self.chrome_alpha()),
+            );
+            substrate_draws = crate::substrate::Substrate::encode(
+                &self.ctx.gpu,
+                &self.ctx.pipelines.substrate,
+                &self.ctx.tiles,
+                &su,
+            );
+        }
+
+        let ctx = &self.ctx.gpu.context;
+        unsafe { ctx.RSSetScissorRects(Some(&[feed_scissor(&self.layout)])) };
+        let cells = self.cells.len();
+        let mut draw_calls =
+            substrate_draws + self.text.encode_below_text(ctx, slot, cells, &uniforms);
+
+        let shape_uniforms = ShapeUniforms::new(uniforms.viewport, uniforms.time_ms);
+        let blue_noise = self.ctx.tiles.blue_noise();
+        draw_calls += self
+            .text
+            .encode_shapes(ctx, slot, &shape_uniforms, blue_noise);
+        draw_calls +=
+            self.text
+                .encode_text(ctx, slot, cells, &uniforms, self.flag_rows.span());
+        if !self.elements.glyphs.is_empty() {
+            let ui = UiTextUniforms::new(
+                self.layout.viewport,
+                uniforms.gamma_boost,
+                self.clock.time_ms(),
+            );
+            draw_calls += self
+                .text
+                .encode_ui_text(ctx, slot, self.elements.glyphs.len(), &ui);
+        }
+
+        unsafe { ctx.RSSetScissorRects(Some(&[full_scissor(&self.layout)])) };
+
+        if self.decay_live(now) {
+            let du = DecayUniforms::new(
+                uniforms.viewport,
+                self.clock.time_ms(),
+                self.intensity,
+                self.flags_mask & fx::DECAY != 0 && self.motion_enabled,
+                self.layout.scale as f32,
+                linear_rgba(self.theme.accent),
+                linear_rgba(self.theme.dim),
+            )
+            .with_feed_shift(self.decay.feed_shift(self.feed_origin()));
+            draw_calls += self.text.encode_decay(ctx, slot, &du);
+        }
+
+        if let Some(quad) = self.cursor_quad() {
+            let scissor = caret_scissor(&self.layout, self.dock_surface_visible());
+            unsafe { ctx.RSSetScissorRects(Some(&[scissor])) };
+            let mut ghosts = [CursorQuad::default(); CURSOR_GHOST_MAX];
+            for ghost in self.cursor_ghosts(quad, &mut ghosts) {
+                draw_calls += self.text.encode_cursor(ctx, *ghost, uniforms.viewport);
+            }
+            draw_calls += self.text.encode_cursor(ctx, quad, uniforms.viewport);
+            unsafe { ctx.RSSetScissorRects(Some(&[full_scissor(&self.layout)])) };
+        }
+
+        if !self.top.is_empty() {
+            draw_calls += self.text.encode_top_shapes_with_alpha_prefix(
+                ctx,
+                slot,
+                &shape_uniforms,
+                blue_noise,
+                &self.ctx.pipelines.shape_keep_alpha,
+                self.translucent_classic_bar_shapes(),
+            );
+            let scale = if self.motion_enabled {
+                self.motion.scale
+            } else {
+                0.0
+            };
+            let (cell_w, row_h) = self.dock_geometry.map_or((0.0, 0.0), |g| (g.cell, g.row_h));
+            let (status_top, status_height) = self.layout.status_bar_band();
+            let (status_cell_w, status_row_h) = self.status_bar_cache.text_geometry();
+            let ui = UiTextUniforms::new(
+                self.layout.viewport,
+                uniforms.gamma_boost,
+                self.clock.time_ms(),
+            )
+            .with_keypress(self.motion.keypress.code(), scale, cell_w, row_h)
+            .with_status(status_top, status_height, status_row_h, status_cell_w);
+            draw_calls += self
+                .text
+                .encode_top_ui_text(ctx, slot, self.top.glyphs.len(), &ui);
+        }
+
+        if let Some((wash, scale_wash_rgb)) = self.unfocused_wash_for_frame(uniforms.viewport, now)
+        {
+            draw_calls += if scale_wash_rgb {
+                self.text.encode_wash_scaled(
+                    ctx,
+                    &self.ctx.pipelines.dim_scale_rgb,
+                    wash,
+                    uniforms.viewport,
+                )
+            } else {
+                self.text.encode_wash(ctx, wash, uniforms.viewport)
+            };
+        }
+
+        self.timers[slot].end(ctx);
+        unsafe { ctx.OMSetRenderTargets(None, None) };
+
+        if present == Present::OnCommandBuffer
+            && let Some(swap_chain) = &drawable.swap_chain
+        {
+            let _ = unsafe { swap_chain.Present(drawable.sync_interval, DXGI_PRESENT(0)) };
+        }
+
+        self.in_flight[slot] = Some(());
         self.frame_index += 1;
 
         let (atlas_occupancy, atlas_evictions) = {
@@ -1059,6 +1282,7 @@ impl Renderer {
 
     /// Blocks until the frame that last used `slot` has completed, then resolves its
     /// GPU timestamps.
+    #[cfg(target_os = "macos")]
     pub(super) fn wait_for_slot(&mut self, slot: usize) {
         let Some(cb) = self.in_flight[slot].take() else {
             return;
@@ -1070,6 +1294,15 @@ impl Renderer {
             cb.waitUntilCompleted();
         }
         self.timers[slot].resolve();
+    }
+
+    /// Completes the prior frame for `slot` and resolves its D3D11 timestamp queries.
+    #[cfg(windows)]
+    pub(super) fn wait_for_slot(&mut self, slot: usize) {
+        if self.in_flight[slot].take().is_none() {
+            return;
+        }
+        self.timers[slot].resolve(&self.ctx.gpu.context);
     }
 
     /// Releases every completed frame retained by the per-slot reuse fence.

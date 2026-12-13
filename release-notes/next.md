@@ -1,5 +1,7 @@
 ## What's new
 
+- Added native Windows support with a Windows Terminal-style tab bar, multi-shell picker (PowerShell, Command Prompt, WSL), native Settings window, and Input Field autosuggestions and completion.
+
 ## Changed
 
 ## Fixed

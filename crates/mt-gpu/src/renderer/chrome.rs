@@ -15,7 +15,12 @@ const SETTINGS_BUTTON_GLYPH: &str = "\u{2699}";
 /// lights on the other side of the header.
 const SETTINGS_BUTTON_SIZE_PT: f64 = 24.0;
 const SETTINGS_BUTTON_HIT_PT: f64 = 28.0;
+#[cfg(not(windows))]
 const SETTINGS_BUTTON_RIGHT_INSET_PT: f64 = 12.0;
+#[cfg(windows)]
+const WIN_CAPTION_BUTTON_W_PT: f64 = 46.0;
+#[cfg(windows)]
+const WIN_CAPTION_TOTAL_W_PT: f64 = WIN_CAPTION_BUTTON_W_PT * 3.0;
 // const SETTINGS_UPDATE_BADGE_DIAMETER_PT: f64 = 5.0;
 const SETTINGS_UPDATE_BADGE_DIAMETER_PT: f64 = 6.0;
 /// Device pixels: a precise 1–2 px visual gap, independent of backing scale.
@@ -53,8 +58,11 @@ fn settings_button_geometry(
     }
     let icon_size = SETTINGS_BUTTON_SIZE_PT * backing_scale;
     let hit_size = SETTINGS_BUTTON_HIT_PT * backing_scale;
-    let icon_x =
-        (viewport_width - SETTINGS_BUTTON_RIGHT_INSET_PT * backing_scale - icon_size).max(0.0);
+    #[cfg(windows)]
+    let right_inset = (WIN_CAPTION_TOTAL_W_PT + 10.0) * backing_scale;
+    #[cfg(not(windows))]
+    let right_inset = SETTINGS_BUTTON_RIGHT_INSET_PT * backing_scale;
+    let icon_x = (viewport_width - right_inset - icon_size).max(0.0);
     let icon_y = ((header_height - icon_size) / 2.0).max(0.0);
     let hit_x =
         (icon_x - (hit_size - icon_size) / 2.0).clamp(0.0, (viewport_width - hit_size).max(0.0));
@@ -181,6 +189,10 @@ impl Renderer {
         // in pass 0, so their prefix is empty.
         self.chrome_bar_shape_count = self.top.shapes.len();
         self.draw_settings_button(&mut atlas);
+        #[cfg(windows)]
+        self.draw_win_tab_strip(&mut atlas);
+        #[cfg(windows)]
+        self.draw_win_caption_buttons(&mut atlas);
         self.draw_input_dock(&mut atlas, now);
         self.draw_preedit(&mut atlas);
         self.draw_rail(&mut atlas);
@@ -203,6 +215,8 @@ impl Renderer {
                 self.clock.time_ms(),
             );
         }
+        #[cfg(windows)]
+        self.draw_win_popup(&mut atlas, now);
     }
 
     /// The header band. Draws into `self.top`, the same arbitrary-x chrome layer the
@@ -1270,4 +1284,1483 @@ impl Renderer {
         )
         .with_device_scale(self.layout.scale)
     }
+
+    #[cfg(windows)]
+    const WIN_TAB_OPEN_SECONDS: f64 = 0.22;
+    #[cfg(windows)]
+    const WIN_TAB_CLOSE_SECONDS: f64 = 0.18;
+    #[cfg(windows)]
+    const WIN_TAB_SWITCH_SECONDS: f64 = 0.18;
+    #[cfg(windows)]
+    const WIN_PLUS_HOLD_SECONDS: f64 = 0.32;
+    #[cfg(windows)]
+    const WIN_POPUP_OPEN_SECONDS: f64 = 0.14;
+
+    #[cfg(windows)]
+    fn win_tab_duration(&self, base: f64) -> f64 {
+        if !self.motion_enabled || self.motion.scale <= 0.0 {
+            return 0.0;
+        }
+        (base * f64::from(self.motion.scale)).clamp(0.06, 0.50)
+    }
+
+    /// Updates the Windows header tab strip items and visibility.
+    #[cfg(windows)]
+    pub fn set_win_tabs(&mut self, tabs: Vec<WinTabItem>, visible: bool, now: f64) {
+        if self.win_tabs == tabs && self.win_tabs_visible == visible {
+            return;
+        }
+        self.win_tabs = tabs;
+        self.win_tabs_visible = visible;
+        self.chrome_dirty = true;
+        self.pacer.wake_once(now);
+    }
+
+    /// Updates the hovered hit target inside the Windows header tab strip.
+    #[cfg(windows)]
+    pub fn set_win_tab_hover(&mut self, hover: Option<WinTabHit>, now: f64) {
+        if self.win_tab_hover == hover {
+            return;
+        }
+        self.win_tab_hover = hover;
+        self.chrome_dirty = true;
+        self.pacer.wake_once(now);
+    }
+
+    /// Starts an entrance animation for a newly opened Windows tab.
+    #[cfg(windows)]
+    pub fn animate_win_tab_open(&mut self, id: u64, now: f64) {
+        let dur = self.win_tab_duration(Self::WIN_TAB_OPEN_SECONDS);
+        if dur <= 0.0 {
+            return;
+        }
+        self.win_tab_motion.opening.retain(|(existing, _)| *existing != id);
+        self.win_tab_motion.opening.push((id, now));
+        self.chrome_dirty = true;
+        self.pacer.note_animation(now, dur);
+        self.pacer.wake_once(now);
+    }
+
+    /// Starts a collapse animation for a closed Windows tab at `insert_idx`.
+    #[cfg(windows)]
+    pub fn animate_win_tab_close(
+        &mut self,
+        insert_idx: usize,
+        title: String,
+        was_active: bool,
+        now: f64,
+    ) {
+        let dur = self.win_tab_duration(Self::WIN_TAB_CLOSE_SECONDS);
+        if dur <= 0.0 {
+            return;
+        }
+        self.win_tab_motion.closing.push(WinClosingTab {
+            insert_idx,
+            title,
+            was_active,
+            start: now,
+        });
+        self.chrome_dirty = true;
+        self.pacer.note_animation(now, dur);
+        self.pacer.wake_once(now);
+    }
+
+    /// Starts an active-indicator glide from `from_tab_rect` to the new active tab.
+    #[cfg(windows)]
+    pub fn animate_win_tab_switch(&mut self, from_tab_rect: Option<[f64; 4]>, now: f64) {
+        let Some([x, _, w, _]) = from_tab_rect else {
+            return;
+        };
+        let dur = self.win_tab_duration(Self::WIN_TAB_SWITCH_SECONDS);
+        if dur <= 0.0 {
+            return;
+        }
+        self.win_tab_motion.indicator_from = Some((x, w, now));
+        self.chrome_dirty = true;
+        self.pacer.note_animation(now, dur);
+        self.pacer.wake_once(now);
+    }
+
+    /// Updates the long-press hold timestamp on the `+` button for visual feedback.
+    #[cfg(windows)]
+    pub fn set_win_plus_press(&mut self, started: Option<f64>, now: f64) {
+        if self.win_tab_motion.plus_press_start == started {
+            return;
+        }
+        self.win_tab_motion.plus_press_start = started;
+        self.chrome_dirty = true;
+        if started.is_some() {
+            self.pacer.note_animation(now, Self::WIN_PLUS_HOLD_SECONDS);
+        }
+        self.pacer.wake_once(now);
+    }
+
+    /// Advances active tab strip animations once per frame and drops finished entries.
+    #[cfg(windows)]
+    pub(super) fn advance_win_tab_animations(&mut self, now: f64) {
+        let popup_animating = self.win_popup.as_ref().is_some_and(|p| p.animating);
+        let had_active = !self.win_tab_motion.opening.is_empty()
+            || !self.win_tab_motion.closing.is_empty()
+            || self.win_tab_motion.indicator_from.is_some()
+            || self.win_tab_motion.plus_press_start.is_some()
+            || popup_animating;
+        if !had_active {
+            return;
+        }
+        let open_dur = self.win_tab_duration(Self::WIN_TAB_OPEN_SECONDS);
+        let close_dur = self.win_tab_duration(Self::WIN_TAB_CLOSE_SECONDS);
+        let switch_dur = self.win_tab_duration(Self::WIN_TAB_SWITCH_SECONDS);
+        let popup_dur = self.win_tab_duration(Self::WIN_POPUP_OPEN_SECONDS);
+
+        self.win_tab_motion
+            .opening
+            .retain(|(_, start)| open_dur > 0.0 && now - *start < open_dur);
+        self.win_tab_motion
+            .closing
+            .retain(|c| close_dur > 0.0 && now - c.start < close_dur);
+        if let Some((_, _, start)) = self.win_tab_motion.indicator_from
+            && (switch_dur <= 0.0 || now - start >= switch_dur)
+        {
+            self.win_tab_motion.indicator_from = None;
+        }
+        if let Some(popup) = &mut self.win_popup
+            && popup.animating
+            && (popup_dur <= 0.0 || now - popup.opened_at >= popup_dur)
+        {
+            popup.animating = false;
+        }
+        self.chrome_dirty = true;
+    }
+
+    /// Opens a GPU-rendered Metalterm popover menu anchored at device-pixel `anchor`.
+    #[cfg(windows)]
+    pub fn open_win_popup(
+        &mut self,
+        anchor: [f64; 2],
+        title: Option<String>,
+        items: Vec<WinPopupItem>,
+        now: f64,
+    ) {
+        if items.is_empty() {
+            self.close_win_popup(now);
+            return;
+        }
+        let s = self.layout.scale * self.layout.ui_scale;
+        let m = self.dock_metrics();
+        let width = {
+            let atlas = Rc::clone(&self.atlas_handle.atlas);
+            let mut atlas = atlas.borrow_mut();
+            let mut scratch = crate::elements::kit::DrawList::default();
+            let mut kit = Kit::new(&mut atlas, &mut self.ui_faces, &mut scratch, &self.theme, m);
+            let mut max_content = 0.0f64;
+            if let Some(t) = &title {
+                let tw = kit.text_width(
+                    t,
+                    crate::overlay::controls::EYEBROW_PT,
+                    crate::overlay::controls::WEIGHT_MEDIUM,
+                ) + t.chars().count() as f64
+                    * crate::overlay::controls::EYEBROW_TRACKING_EM
+                    * crate::overlay::controls::EYEBROW_PT
+                    * m.zoom
+                    * m.scale;
+                max_content = max_content.max(tw);
+            }
+            for item in &items {
+                let mut row_w = kit.text_width(
+                    &item.label,
+                    crate::overlay::controls::LABEL_PT,
+                    crate::overlay::controls::WEIGHT_MEDIUM,
+                );
+                if item.accent_dot {
+                    row_w += 12.0 * s;
+                }
+                if let Some(sc) = &item.shortcut {
+                    row_w += 22.0 * s
+                        + kit.text_width(sc, 9.5, crate::overlay::controls::WEIGHT_REGULAR);
+                }
+                max_content = max_content.max(row_w);
+            }
+            let min_w = 188.0 * s;
+            let max_w = (self.layout.viewport[0] - 16.0 * s).clamp(min_w, 320.0 * s);
+            (max_content + 34.0 * s).clamp(min_w, max_w)
+        };
+
+        let dur = self.win_tab_duration(Self::WIN_POPUP_OPEN_SECONDS);
+        self.win_popup = Some(WinPopupMenu {
+            title,
+            anchor,
+            items,
+            selected: None,
+            width,
+            opened_at: now,
+            animating: dur > 0.0,
+        });
+        self.chrome_dirty = true;
+        self.pacer.wake_once(now);
+        if dur > 0.0 {
+            self.pacer.note_animation(now, dur);
+        }
+    }
+
+    /// Closes the Windows popover menu if open.
+    #[cfg(windows)]
+    pub fn close_win_popup(&mut self, now: f64) {
+        if self.win_popup.take().is_some() {
+            self.chrome_dirty = true;
+            self.pacer.wake_once(now);
+        }
+    }
+
+    /// Whether a Windows GPU popover menu is currently open.
+    #[cfg(windows)]
+    #[must_use]
+    pub fn win_popup_open(&self) -> bool {
+        self.win_popup.is_some()
+    }
+
+    /// Updates popup hover highlight for device-pixel `point`.
+    /// Returns `true` when the pointer rests over an enabled item.
+    #[cfg(windows)]
+    pub fn win_popup_pointer_move(&mut self, point: [f64; 2], now: f64) -> bool {
+        let hit = self.win_popup_hit_index(point);
+        let Some(popup) = &mut self.win_popup else {
+            return false;
+        };
+        if popup.selected != hit {
+            popup.selected = hit;
+            self.chrome_dirty = true;
+            self.pacer.wake_once(now);
+        }
+        hit.is_some()
+    }
+
+    /// Returns the enabled item ID at device-pixel `point` without changing popup state.
+    #[cfg(windows)]
+    #[must_use]
+    pub fn win_popup_hit_item(&self, point: [f64; 2]) -> Option<u32> {
+        let idx = self.win_popup_hit_index(point)?;
+        self.win_popup
+            .as_ref()?
+            .items
+            .get(idx)
+            .filter(|item| item.enabled)
+            .map(|item| item.id)
+    }
+
+    /// Handles a left click inside or outside the open popover.
+    ///
+    /// Returns `None` when clicked outside (closing the menu), `Some(Some(id))` when
+    /// an enabled item is activated (closing the menu), or `Some(None)` when clicking
+    /// inert padding/headers inside the menu.
+    #[cfg(windows)]
+    pub fn win_popup_click(&mut self, point: [f64; 2], now: f64) -> Option<Option<u32>> {
+        let layout = self.win_popup_layout()?;
+        if !win_rect_contains(layout.panel, point) {
+            self.close_win_popup(now);
+            return None;
+        }
+        for (idx, rect) in layout.rows {
+            if win_rect_contains(rect, point) {
+                if let Some(item) = self.win_popup.as_ref().and_then(|p| p.items.get(idx))
+                    && item.enabled
+                {
+                    let id = item.id;
+                    self.close_win_popup(now);
+                    return Some(Some(id));
+                }
+                return Some(None);
+            }
+        }
+        Some(None)
+    }
+
+    /// Handles Win32 virtual keys while the popover is open.
+    ///
+    /// Returns `None` if no popup is open, `Some(Some(id))` when an item is activated
+    /// (`Enter`/`Space`), or `Some(None)` when consumed (navigation or `Escape`).
+    #[cfg(windows)]
+    pub fn win_popup_key(&mut self, vk: u16, now: f64) -> Option<Option<u32>> {
+        const VK_RETURN: u16 = 0x0D;
+        const VK_ESCAPE: u16 = 0x1B;
+        const VK_SPACE: u16 = 0x20;
+        const VK_END: u16 = 0x23;
+        const VK_HOME: u16 = 0x24;
+        const VK_UP: u16 = 0x26;
+        const VK_DOWN: u16 = 0x28;
+
+        let popup = self.win_popup.as_mut()?;
+        match vk {
+            VK_ESCAPE => {
+                self.close_win_popup(now);
+                Some(None)
+            }
+            VK_RETURN | VK_SPACE => {
+                if let Some(idx) = popup.selected
+                    && let Some(item) = popup.items.get(idx)
+                    && item.enabled
+                {
+                    let id = item.id;
+                    self.close_win_popup(now);
+                    Some(Some(id))
+                } else {
+                    Some(None)
+                }
+            }
+            VK_DOWN => {
+                let next = next_enabled_popup_index(&popup.items, popup.selected, 1);
+                if popup.selected != next {
+                    popup.selected = next;
+                    self.chrome_dirty = true;
+                    self.pacer.wake_once(now);
+                }
+                Some(None)
+            }
+            VK_UP => {
+                let next = next_enabled_popup_index(&popup.items, popup.selected, -1);
+                if popup.selected != next {
+                    popup.selected = next;
+                    self.chrome_dirty = true;
+                    self.pacer.wake_once(now);
+                }
+                Some(None)
+            }
+            VK_HOME => {
+                let next = popup.items.iter().position(|i| i.enabled);
+                if popup.selected != next {
+                    popup.selected = next;
+                    self.chrome_dirty = true;
+                    self.pacer.wake_once(now);
+                }
+                Some(None)
+            }
+            VK_END => {
+                let next = popup.items.iter().rposition(|i| i.enabled);
+                if popup.selected != next {
+                    popup.selected = next;
+                    self.chrome_dirty = true;
+                    self.pacer.wake_once(now);
+                }
+                Some(None)
+            }
+            _ => Some(None),
+        }
+    }
+
+    #[cfg(windows)]
+    fn win_popup_hit_index(&self, point: [f64; 2]) -> Option<usize> {
+        let layout = self.win_popup_layout()?;
+        let items = &self.win_popup.as_ref()?.items;
+        layout.rows.into_iter().find_map(|(idx, rect)| {
+            (win_rect_contains(rect, point) && items.get(idx).is_some_and(|item| item.enabled))
+                .then_some(idx)
+        })
+    }
+
+    #[cfg(windows)]
+    fn win_popup_layout(&self) -> Option<WinPopupLayout> {
+        let popup = self.win_popup.as_ref()?;
+        let s = self.layout.scale * self.layout.ui_scale;
+        let pad_x = 5.0 * s;
+        let pad_y = 6.0 * s;
+        let eyebrow_h = 22.0 * s;
+        let row_h = 28.0 * s;
+        let sep_h = 9.0 * s;
+        let margin = 8.0 * s;
+
+        let mut content_h = pad_y * 2.0;
+        if popup.title.is_some() {
+            content_h += eyebrow_h;
+        }
+        for (idx, item) in popup.items.iter().enumerate() {
+            if idx > 0 && item.separator_before {
+                content_h += sep_h;
+            }
+            content_h += row_h;
+        }
+
+        let vw = self.layout.viewport[0];
+        let vh = self.layout.viewport[1];
+        let w = popup.width.min((vw - 2.0 * margin).max(80.0 * s));
+        let h = content_h;
+
+        let x = if popup.anchor[0] + w <= vw - margin {
+            popup.anchor[0].max(margin)
+        } else if popup.anchor[0] - w >= margin {
+            popup.anchor[0] - w
+        } else {
+            (vw - margin - w).max(margin)
+        };
+        let y = if popup.anchor[1] + h <= vh - margin {
+            popup.anchor[1].max(margin)
+        } else {
+            (popup.anchor[1] - h).clamp(margin, (vh - margin - h).max(margin))
+        };
+
+        let panel = crate::elements::kit::Rect { x, y, w, h };
+        let mut cur_y = y + pad_y;
+        let eyebrow_y = popup.title.as_ref().map(|_| {
+            let ey = cur_y;
+            cur_y += eyebrow_h;
+            ey
+        });
+
+        let mut separators = Vec::new();
+        let mut rows = Vec::with_capacity(popup.items.len());
+        let row_w = (w - 2.0 * pad_x).max(0.0);
+        for (idx, item) in popup.items.iter().enumerate() {
+            if idx > 0 && item.separator_before {
+                separators.push(cur_y + sep_h * 0.5);
+                cur_y += sep_h;
+            }
+            rows.push((
+                idx,
+                crate::elements::kit::Rect {
+                    x: x + pad_x,
+                    y: cur_y,
+                    w: row_w,
+                    h: row_h,
+                },
+            ));
+            cur_y += row_h;
+        }
+
+        Some(WinPopupLayout {
+            panel,
+            eyebrow_y,
+            separators,
+            rows,
+        })
+    }
+
+    #[cfg(windows)]
+    fn draw_win_popup(&mut self, atlas: &mut mt_atlas::Atlas, now: f64) {
+        let Some(popup) = self.win_popup.clone() else {
+            return;
+        };
+        let Some(layout) = self.win_popup_layout() else {
+            return;
+        };
+        let s = self.layout.scale * self.layout.ui_scale;
+        let m = self.dock_metrics();
+        let dur = self.win_tab_duration(Self::WIN_POPUP_OPEN_SECONDS);
+        let t = if popup.animating && dur > 0.0 {
+            ((now - popup.opened_at) / dur).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let ease = 1.0 - (1.0 - t).powi(3);
+        let alpha = ease;
+        let y_shift = -(1.0 - ease) * 5.0 * s;
+
+        let panel_rect = crate::elements::kit::Rect {
+            x: layout.panel.x,
+            y: layout.panel.y + y_shift,
+            w: layout.panel.w,
+            h: layout.panel.h,
+        };
+        let mut kit = Kit::new(atlas, &mut self.ui_faces, &mut self.top, &self.theme, m);
+        crate::overlay::controls::panel(&mut kit, panel_rect, 10.0, alpha, s, false);
+
+        if let (Some(title), Some(ey)) = (&popup.title, layout.eyebrow_y) {
+            let (eb_base, _) = kit.text_metrics(
+                crate::overlay::controls::EYEBROW_PT,
+                crate::overlay::controls::WEIGHT_MEDIUM,
+            );
+            crate::overlay::controls::eyebrow(
+                &mut kit,
+                title,
+                panel_rect.x + 15.0 * s,
+                ey + y_shift + 4.0 * s + eb_base,
+                alpha,
+            );
+        }
+
+        for sep_y in layout.separators {
+            crate::overlay::controls::rule(
+                &mut kit,
+                panel_rect.x + 10.0 * s,
+                sep_y + y_shift,
+                (panel_rect.w - 20.0 * s).max(1.0),
+                alpha as f32,
+            );
+        }
+
+        let theme = *kit.theme();
+        let mut reg_metrics: Option<(f64, f64)> = None;
+        let mut med_metrics: Option<(f64, f64)> = None;
+
+        for (idx, row) in layout.rows {
+            let Some(item) = popup.items.get(idx) else {
+                continue;
+            };
+            let selected = popup.selected == Some(idx) && item.enabled;
+            let row_rect = crate::elements::kit::Rect {
+                x: row.x,
+                y: row.y + y_shift,
+                w: row.w,
+                h: row.h,
+            };
+            if selected {
+                kit.panel(
+                    row_rect,
+                    6.0 * s,
+                    crate::elements::kit::with_alpha(theme.selection_a(), alpha as f32),
+                    Role::Accent.at(&theme, 0.22 * alpha as f32),
+                    m.hairline,
+                );
+            }
+
+            let weight = if selected {
+                crate::overlay::controls::WEIGHT_MEDIUM
+            } else {
+                crate::overlay::controls::WEIGHT_REGULAR
+            };
+            let (baseline, line_h) = if selected {
+                *med_metrics.get_or_insert_with(|| {
+                    kit.text_metrics(crate::overlay::controls::LABEL_PT, weight)
+                })
+            } else {
+                *reg_metrics.get_or_insert_with(|| {
+                    kit.text_metrics(crate::overlay::controls::LABEL_PT, weight)
+                })
+            };
+            let pen_y = row_rect.y + (row_rect.h - line_h) * 0.5 + baseline;
+            let mut tx = row_rect.x + 10.0 * s;
+
+            if item.accent_dot {
+                let dot_s = (5.0 * s).max(5.0);
+                let dot_alpha = if !item.enabled {
+                    0.35
+                } else if selected {
+                    0.98
+                } else {
+                    0.72
+                };
+                kit.panel(
+                    crate::elements::kit::Rect {
+                        x: tx,
+                        y: row_rect.y + (row_rect.h - dot_s) * 0.5,
+                        w: dot_s,
+                        h: dot_s,
+                    },
+                    dot_s * 0.5,
+                    Role::Accent.at(&theme, (dot_alpha * alpha) as f32),
+                    0,
+                    0.0,
+                );
+                tx += dot_s + 7.0 * s;
+            }
+
+            let mut right_bound = row_rect.right() - 10.0 * s;
+            if let Some(sc) = &item.shortcut {
+                let sc_w = kit.text_width(sc, 9.5, crate::overlay::controls::WEIGHT_REGULAR);
+                let sc_x = row_rect.right() - 10.0 * s - sc_w;
+                let (sc_base, sc_h) =
+                    kit.text_metrics(9.5, crate::overlay::controls::WEIGHT_REGULAR);
+                let sc_y = row_rect.y + (row_rect.h - sc_h) * 0.5 + sc_base;
+                let sc_color = if selected {
+                    crate::elements::kit::with_alpha(
+                        Role::Fg.color(&theme),
+                        (0.72 * alpha) as f32,
+                    )
+                } else if item.enabled {
+                    crate::overlay::controls::text_tier(
+                        &kit,
+                        Role::Dim,
+                        crate::overlay::controls::tier::METADATA,
+                        alpha,
+                    )
+                } else {
+                    crate::overlay::controls::text_tier(
+                        &kit,
+                        Role::Dim,
+                        crate::overlay::controls::tier::FAINT,
+                        alpha,
+                    )
+                };
+                kit.text(
+                    sc,
+                    [sc_x, sc_y],
+                    9.5,
+                    crate::overlay::controls::WEIGHT_REGULAR,
+                    sc_color,
+                );
+                right_bound = sc_x - 10.0 * s;
+            }
+
+            let max_label_w = (right_bound - tx).max(0.0);
+            if max_label_w > 6.0 * s && !item.label.is_empty() {
+                let label = fit_tab_title(
+                    &mut kit,
+                    &item.label,
+                    max_label_w,
+                    crate::overlay::controls::LABEL_PT,
+                    weight,
+                );
+                if !label.is_empty() {
+                    let fg = if !item.enabled {
+                        crate::overlay::controls::text_tier(
+                            &kit,
+                            Role::Dim,
+                            crate::overlay::controls::tier::FAINT,
+                            alpha,
+                        )
+                    } else if selected {
+                        crate::overlay::controls::ink(&kit, Role::Fg, 1.0, alpha)
+                    } else {
+                        crate::overlay::controls::text_tier(
+                            &kit,
+                            Role::Fg,
+                            crate::overlay::controls::tier::STRONG,
+                            alpha,
+                        )
+                    };
+                    kit.text(
+                        &label,
+                        [tx, pen_y],
+                        crate::overlay::controls::LABEL_PT,
+                        weight,
+                        fg,
+                    );
+                }
+            }
+        }
+    }
+
+    /// Current device-pixel rect of tab `idx`, if laid out.
+    #[cfg(windows)]
+    #[must_use]
+    pub fn win_tab_rect(&self, idx: usize) -> Option<[f64; 4]> {
+        let geom = self.win_tab_strip_geometry(self.clock.now())?;
+        geom.slots
+            .iter()
+            .find(|s| s.tab_index == Some(idx))
+            .map(|s| s.rect)
+    }
+
+    /// Current device-pixel rect of the `+` button, if laid out.
+    #[cfg(windows)]
+    #[must_use]
+    pub fn win_plus_button_rect(&self) -> Option<[f64; 4]> {
+        self.win_tab_strip_geometry(self.clock.now()).map(|g| g.plus)
+    }
+
+    /// Hit-tests a device-pixel point against live tabs, close buttons, and `+`.
+    #[cfg(windows)]
+    #[must_use]
+    pub fn win_tab_hit_test(&self, point: [f64; 2]) -> Option<WinTabHit> {
+        let geom = self.win_tab_strip_geometry(self.clock.now())?;
+        let contains = |r: [f64; 4]| {
+            point[0] >= r[0]
+                && point[0] < r[0] + r[2]
+                && point[1] >= r[1]
+                && point[1] < r[1] + r[3]
+        };
+        for slot in &geom.slots {
+            let Some(idx) = slot.tab_index else {
+                continue;
+            };
+            if let Some(cr) = slot.close_rect
+                && contains(cr)
+            {
+                return Some(WinTabHit::Close(idx));
+            }
+            if contains(slot.rect) {
+                return Some(WinTabHit::Tab(idx));
+            }
+        }
+        if contains(geom.plus) {
+            return Some(WinTabHit::NewTab);
+        }
+        None
+    }
+
+    /// Updates the hovered Windows 11 caption button (`Minimize`, `Maximize`, `Close`).
+    #[cfg(windows)]
+    pub fn set_win_caption_hover(&mut self, hover: Option<WinCaptionButton>, now: f64) {
+        if self.win_caption_hover == hover {
+            return;
+        }
+        self.win_caption_hover = hover;
+        self.chrome_dirty = true;
+        self.pacer.wake_once(now);
+    }
+
+    /// Updates whether the Windows window is maximized (switches Maximize/Restore icon and top padding).
+    #[cfg(windows)]
+    pub fn set_win_maximized(&mut self, maximized: bool, now: f64) {
+        if self.win_maximized == maximized {
+            return;
+        }
+        self.win_maximized = maximized;
+        self.chrome_dirty = true;
+        self.pacer.wake_once(now);
+    }
+
+    /// Returns the merged Windows header height in device pixels.
+    #[cfg(windows)]
+    #[must_use]
+    pub fn win_header_height(&self) -> f64 {
+        self.header_control_height()
+    }
+
+    /// Hit-tests a device-pixel point against the top-right Windows 11 caption buttons.
+    #[cfg(windows)]
+    #[must_use]
+    pub fn win_caption_hit_test(&self, point: [f64; 2]) -> Option<WinCaptionButton> {
+        let rects = win_caption_button_rects(
+            self.layout.viewport[0],
+            self.header_control_height(),
+            self.layout.scale,
+        )?;
+        let contains = |r: [f64; 4]| {
+            point[0] >= r[0]
+                && point[0] < r[0] + r[2]
+                && point[1] >= r[1]
+                && point[1] < r[1] + r[3]
+        };
+        if contains(rects.minimize) {
+            Some(WinCaptionButton::Minimize)
+        } else if contains(rects.maximize) {
+            Some(WinCaptionButton::Maximize)
+        } else if contains(rects.close) {
+            Some(WinCaptionButton::Close)
+        } else {
+            None
+        }
+    }
+
+    #[cfg(windows)]
+    fn draw_win_caption_buttons(&mut self, atlas: &mut mt_atlas::Atlas) {
+        if !self.header_visible {
+            return;
+        }
+        let scale = self.layout.scale;
+        let header_h = self.layout.chrome_top.round().max(self.header_control_height());
+        let Some(rects) = win_caption_button_rects(self.layout.viewport[0], header_h, scale) else {
+            return;
+        };
+        let hover = self.win_caption_hover;
+        let maximized = self.win_maximized;
+        let theme = self.theme;
+        let m = self.dock_metrics().with_device_scale(scale);
+        let mut kit = Kit::new(atlas, &mut self.ui_faces, &mut self.top, &self.theme, m);
+        let stroke_w = (1.0 * scale).max(1.0);
+        let header_bg = if theme.material.is_some() {
+            theme.bg
+        } else {
+            theme.bg_up()
+        };
+
+        let draw_hover_bg = |kit: &mut Kit<'_>, rect: [f64; 4], fill: u32| {
+            kit.push_shape(crate::shape::ShapeInstance {
+                origin: [rect[0] as f32, rect[1] as f32],
+                size: [rect[2] as f32, rect[3] as f32],
+                radius: 0.0,
+                stroke_w: 0.0,
+                fill,
+                stroke_col: 0,
+                birth_ms: 0,
+                anim: 0,
+                square_corners: 0,
+            });
+        };
+
+        // Minimize
+        let min_hov = hover == Some(WinCaptionButton::Minimize);
+        let min_bg = if min_hov {
+            Role::Fg.at(&theme, 0.08)
+        } else {
+            header_bg
+        };
+        if min_hov {
+            draw_hover_bg(&mut kit, rects.minimize, min_bg);
+        }
+        let icon_col = Role::Fg.at(&theme, 0.80);
+        let glyph_w = (10.0 * scale).round().max(8.0);
+        let min_x = rects.minimize[0] + (rects.minimize[2] - glyph_w) * 0.5;
+        let min_y = rects.minimize[1] + (rects.minimize[3] - stroke_w) * 0.5;
+        kit.push_shape(crate::shape::ShapeInstance {
+            origin: [min_x as f32, min_y as f32],
+            size: [glyph_w as f32, stroke_w as f32],
+            radius: 0.0,
+            stroke_w: 0.0,
+            fill: icon_col,
+            stroke_col: 0,
+            birth_ms: 0,
+            anim: 0,
+            square_corners: 0,
+        });
+
+        // Maximize / Restore
+        let max_hov = hover == Some(WinCaptionButton::Maximize);
+        let max_bg = if max_hov {
+            Role::Fg.at(&theme, 0.08)
+        } else {
+            header_bg
+        };
+        if max_hov {
+            draw_hover_bg(&mut kit, rects.maximize, max_bg);
+        }
+        if maximized {
+            let box_s = (8.0 * scale).round().max(6.0);
+            let off = (2.0 * scale).round().max(2.0);
+            let fx = rects.maximize[0] + (rects.maximize[2] - (box_s + off)) * 0.5;
+            let fy = rects.maximize[1] + (rects.maximize[3] - (box_s + off)) * 0.5 + off;
+            kit.push_shape(crate::shape::ShapeInstance {
+                origin: [(fx + off) as f32, (fy - off) as f32],
+                size: [box_s as f32, box_s as f32],
+                radius: (1.0 * scale) as f32,
+                stroke_w: stroke_w as f32,
+                fill: 0,
+                stroke_col: Role::Fg.at(&theme, 0.65),
+                birth_ms: 0,
+                anim: 0,
+                square_corners: 0,
+            });
+            kit.push_shape(crate::shape::ShapeInstance {
+                origin: [fx as f32, fy as f32],
+                size: [box_s as f32, box_s as f32],
+                radius: (1.0 * scale) as f32,
+                stroke_w: stroke_w as f32,
+                fill: crate::elements::kit::with_alpha(max_bg, 1.0),
+                stroke_col: icon_col,
+                birth_ms: 0,
+                anim: 0,
+                square_corners: 0,
+            });
+        } else {
+            let box_s = (9.5 * scale).round().max(8.0);
+            let bx = rects.maximize[0] + (rects.maximize[2] - box_s) * 0.5;
+            let by = rects.maximize[1] + (rects.maximize[3] - box_s) * 0.5;
+            kit.push_shape(crate::shape::ShapeInstance {
+                origin: [bx as f32, by as f32],
+                size: [box_s as f32, box_s as f32],
+                radius: (1.0 * scale) as f32,
+                stroke_w: stroke_w as f32,
+                fill: 0,
+                stroke_col: icon_col,
+                birth_ms: 0,
+                anim: 0,
+                square_corners: 0,
+            });
+        }
+
+        // Close
+        let close_hov = hover == Some(WinCaptionButton::Close);
+        if close_hov {
+            draw_hover_bg(&mut kit, rects.close, 0xC42B_1CFF);
+        }
+        let (x_base, x_h) = kit.text_metrics(13.5, crate::elements::kit::WEIGHT_REGULAR);
+        let xw = kit.text_width("\u{00D7}", 13.5, crate::elements::kit::WEIGHT_REGULAR);
+        let cx = rects.close[0] + (rects.close[2] - xw) * 0.5;
+        let cy = rects.close[1] + (rects.close[3] - x_h) * 0.5 + x_base;
+        let close_ink = if close_hov { 0xFFFF_FFFF } else { icon_col };
+        kit.text(
+            "\u{00D7}",
+            [cx, cy],
+            13.5,
+            crate::elements::kit::WEIGHT_REGULAR,
+            close_ink,
+        );
+    }
+
+    #[cfg(windows)]
+    fn win_tab_strip_geometry(&self, now: f64) -> Option<WinTabStripGeometry> {
+        if !self.header_visible || !self.win_tabs_visible || self.win_tabs.is_empty() {
+            return None;
+        }
+        let header_h = self
+            .layout
+            .chrome_top
+            .round()
+            .max(self.header_control_height());
+        let viewport_w = self.layout.viewport[0];
+        if header_h <= 0.0 || viewport_w <= 0.0 {
+            return None;
+        }
+        let scale = self.layout.scale;
+        let s = scale * self.layout.ui_scale;
+        // Leave clear draggable titlebar space before the Settings gear & caption buttons.
+        let right_limit = settings_button_geometry(viewport_w, header_h, scale)
+            .map_or(
+                (viewport_w - (WIN_CAPTION_TOTAL_W_PT + 36.0) * scale).max(0.0),
+                |g| (g.hit[0] - 32.0 * s).max(0.0),
+            );
+        let left_x = 8.0 * s;
+        if right_limit <= left_x + 48.0 * s {
+            return None;
+        }
+
+        let top_pad = if self.win_maximized {
+            3.0 * scale
+        } else {
+            6.0 * scale
+        };
+        let tab_h = (header_h - top_pad).max(20.0 * scale);
+        let plus_s = (26.0 * s).min(tab_h - 4.0 * scale).max(18.0 * scale);
+        let plus_y = top_pad + (tab_h - plus_s) * 0.5;
+        let tail_gap = 6.0 * s;
+        let tab_gap = 2.0 * s;
+
+        let open_dur = self.win_tab_duration(Self::WIN_TAB_OPEN_SECONDS);
+        let close_dur = self.win_tab_duration(Self::WIN_TAB_CLOSE_SECONDS);
+        let n = self.win_tabs.len();
+
+        struct PendingSlot {
+            tab_index: Option<usize>,
+            closing_idx: Option<usize>,
+            weight: f64,
+            alpha: f64,
+            y_offset: f64,
+        }
+
+        let mut pending: Vec<PendingSlot> = Vec::with_capacity(n + self.win_tab_motion.closing.len());
+        let push_closing = |pending: &mut Vec<PendingSlot>, target: usize| {
+            for (ci, c) in self.win_tab_motion.closing.iter().enumerate() {
+                if c.insert_idx.min(n) == target && close_dur > 0.0 {
+                    let t = ((now - c.start) / close_dur).clamp(0.0, 1.0);
+                    let ease = crate::motion::ease_in_out_cubic(t);
+                    let weight = (1.0 - ease).max(0.0);
+                    if weight > 0.005 {
+                        pending.push(PendingSlot {
+                            tab_index: None,
+                            closing_idx: Some(ci),
+                            weight,
+                            alpha: weight,
+                            y_offset: ease * 4.0 * s,
+                        });
+                    }
+                }
+            }
+        };
+
+        for (i, item) in self.win_tabs.iter().enumerate() {
+            push_closing(&mut pending, i);
+            let (weight, alpha, y_offset) = if open_dur > 0.0
+                && let Some((_, start)) = self.win_tab_motion.opening.iter().find(|(id, _)| *id == item.id)
+            {
+                let t = ((now - *start) / open_dur).clamp(0.0, 1.0);
+                let ease = 1.0 - (1.0 - t).powi(3);
+                (ease.max(0.02), ease, (1.0 - ease) * 5.0 * s)
+            } else {
+                (1.0, 1.0, 0.0)
+            };
+            pending.push(PendingSlot {
+                tab_index: Some(i),
+                closing_idx: None,
+                weight,
+                alpha,
+                y_offset,
+            });
+        }
+        push_closing(&mut pending, n);
+
+        let total_weight = pending.iter().map(|p| p.weight).sum::<f64>().max(0.01);
+        let gaps_weight = (total_weight - 1.0).max(0.0);
+        let max_tabs_w = (right_limit - left_x - tail_gap - plus_s - tab_gap * gaps_weight).max(0.0);
+        let raw_unit = max_tabs_w / total_weight;
+        let min_unit = (64.0 * s).min(raw_unit.max(0.0));
+        let unit_w = raw_unit.clamp(min_unit, 224.0 * s);
+
+        let close_s = (18.0 * s).clamp(14.0 * scale, tab_h - 6.0 * scale);
+        let close_inset = 7.0 * s;
+
+        let mut slots = Vec::with_capacity(pending.len());
+        let mut cur_x = left_x;
+        let last_idx = pending.len().saturating_sub(1);
+        for (pi, slot) in pending.into_iter().enumerate() {
+            let slot_w = (unit_w * slot.weight).max(2.0);
+            let y = top_pad + slot.y_offset;
+            let rect = [cur_x, y, slot_w, (tab_h - slot.y_offset).max(4.0)];
+            let close_rect = if slot.tab_index.is_some() && slot_w >= close_s + 26.0 * s {
+                let cx = (cur_x + slot_w - close_s - close_inset).max(cur_x + 2.0 * scale);
+                let cy = y + (rect[3] - close_s) * 0.5;
+                Some([cx, cy, close_s, close_s])
+            } else {
+                None
+            };
+            slots.push(WinTabVisualSlot {
+                tab_index: slot.tab_index,
+                closing_idx: slot.closing_idx,
+                rect,
+                close_rect,
+                alpha: slot.alpha,
+            });
+            cur_x += slot_w + if pi < last_idx { tab_gap * slot.weight } else { 0.0 };
+        }
+
+        let plus_x = (cur_x + tail_gap).clamp(left_x, (right_limit - plus_s).max(left_x));
+        Some(WinTabStripGeometry {
+            slots,
+            plus: [plus_x, plus_y, plus_s, plus_s],
+        })
+    }
+
+    #[cfg(windows)]
+    fn draw_win_tab_strip(&mut self, atlas: &mut mt_atlas::Atlas) {
+        let now = self.clock.now();
+        let Some(geom) = self.win_tab_strip_geometry(now) else {
+            return;
+        };
+        let s = self.layout.scale * self.layout.ui_scale;
+        let tab_radius = 8.0 * s;
+        let hover_radius = 6.0 * s;
+        let bottom_square =
+            crate::shape::corners::BOTTOM_LEFT | crate::shape::corners::BOTTOM_RIGHT;
+        let scale = self.layout.scale;
+        let m = self.dock_metrics().with_device_scale(scale);
+        let items = self.win_tabs.clone();
+        let closing = self.win_tab_motion.closing.clone();
+        let hover = self.win_tab_hover;
+        let indicator_from = self.win_tab_motion.indicator_from;
+        let switch_dur = self.win_tab_duration(Self::WIN_TAB_SWITCH_SECONDS);
+        let plus_press_start = self.win_tab_motion.plus_press_start;
+        let theme = self.theme;
+        let seam_h = (1.5 * scale).max(2.0);
+        let mut kit = Kit::new(atlas, &mut self.ui_faces, &mut self.top, &self.theme, m);
+        let (lbl_base, lbl_h) = kit.text_metrics(10.5, crate::elements::kit::WEIGHT_REGULAR);
+        let (btn_base, btn_h) = kit.text_metrics(13.0, crate::elements::kit::WEIGHT_REGULAR);
+        let (close_base, close_h) = kit.text_metrics(10.5, crate::elements::kit::WEIGHT_REGULAR);
+
+        let mut active_target_rect: Option<[f64; 4]> = None;
+
+        for (slot_pos, slot) in geom.slots.iter().enumerate() {
+            let alpha = slot.alpha.clamp(0.0, 1.0) as f32;
+            let rect = crate::elements::kit::Rect {
+                x: slot.rect[0],
+                y: slot.rect[1],
+                w: slot.rect[2],
+                h: slot.rect[3],
+            };
+
+            if let Some(ci) = slot.closing_idx
+                && let Some(ghost) = closing.get(ci)
+            {
+                if ghost.was_active {
+                    kit.push_shape(crate::shape::ShapeInstance {
+                        origin: [rect.x as f32, rect.y as f32],
+                        size: [rect.w as f32, rect.h as f32],
+                        radius: tab_radius as f32,
+                        stroke_w: m.hairline as f32,
+                        fill: crate::elements::kit::with_alpha(theme.bg, alpha),
+                        stroke_col: crate::elements::kit::with_alpha(theme.line2(), alpha),
+                        birth_ms: 0,
+                        anim: 0,
+                        square_corners: bottom_square,
+                    });
+                } else {
+                    kit.panel(
+                        crate::elements::kit::Rect {
+                            x: rect.x + 2.0 * s,
+                            y: rect.y + 2.0 * scale,
+                            w: (rect.w - 4.0 * s).max(1.0),
+                            h: (rect.h - 4.0 * scale).max(1.0),
+                        },
+                        hover_radius,
+                        Role::Fg.at(&theme, 0.05 * alpha),
+                        0,
+                        0.0,
+                    );
+                }
+                let text_x = rect.x + 11.0 * s;
+                let max_title_w = (rect.right() - 8.0 * s - text_x).max(0.0);
+                if max_title_w > 10.0 * s && !ghost.title.is_empty() {
+                    let w = if ghost.was_active {
+                        crate::overlay::controls::WEIGHT_MEDIUM
+                    } else {
+                        crate::elements::kit::WEIGHT_REGULAR
+                    };
+                    let fitted = fit_tab_title(&mut kit, &ghost.title, max_title_w, 10.5, w);
+                    if !fitted.is_empty() {
+                        let py = rect.y + (rect.h - lbl_h) * 0.5 + lbl_base;
+                        kit.text(
+                            &fitted,
+                            [text_x, py],
+                            10.5,
+                            w,
+                            Role::Dim.at(&theme, 0.80 * alpha),
+                        );
+                    }
+                }
+                continue;
+            }
+
+            let Some(idx) = slot.tab_index else {
+                continue;
+            };
+            let Some(item) = items.get(idx) else {
+                continue;
+            };
+            if item.active {
+                active_target_rect = Some(slot.rect);
+            }
+
+            let tab_hov = matches!(hover, Some(WinTabHit::Tab(h) | WinTabHit::Close(h)) if h == idx);
+            let close_hov = hover == Some(WinTabHit::Close(idx));
+
+            if item.active {
+                let active_fill = if theme.material.is_some() {
+                    crate::elements::kit::with_alpha(theme.bg, 0.90 * alpha)
+                } else {
+                    crate::elements::kit::with_alpha(theme.bg, alpha)
+                };
+                // Attached Windows Terminal tab: rounded top corners, square bottom merging past the header hairline.
+                kit.push_shape(crate::shape::ShapeInstance {
+                    origin: [rect.x as f32, rect.y as f32],
+                    size: [rect.w as f32, (rect.h + seam_h) as f32],
+                    radius: tab_radius as f32,
+                    stroke_w: m.hairline as f32,
+                    fill: active_fill,
+                    stroke_col: crate::elements::kit::with_alpha(theme.line2(), alpha),
+                    birth_ms: 0,
+                    anim: 0,
+                    square_corners: bottom_square,
+                });
+                // Mask the bottom stroke & header rule so active tab blends continuously into the canvas.
+                if rect.w > 2.0 * m.hairline + 2.0 {
+                    kit.push_shape(crate::shape::ShapeInstance {
+                        origin: [
+                            (rect.x + m.hairline) as f32,
+                            (rect.bottom() - m.hairline) as f32,
+                        ],
+                        size: [
+                            (rect.w - 2.0 * m.hairline) as f32,
+                            (seam_h + m.hairline * 2.0) as f32,
+                        ],
+                        radius: 0.0,
+                        stroke_w: 0.0,
+                        fill: active_fill,
+                        stroke_col: 0,
+                        birth_ms: 0,
+                        anim: 0,
+                        square_corners: 0,
+                    });
+                }
+            } else {
+                if tab_hov {
+                    kit.panel(
+                        crate::elements::kit::Rect {
+                            x: rect.x + 2.0 * s,
+                            y: rect.y + 2.0 * scale,
+                            w: (rect.w - 4.0 * s).max(1.0),
+                            h: (rect.h - 4.0 * scale).max(1.0),
+                        },
+                        hover_radius,
+                        Role::Fg.at(&theme, 0.075 * alpha),
+                        0,
+                        0.0,
+                    );
+                }
+                // Subtle vertical divider between adjacent inactive unhovered tabs.
+                let next_is_active_or_hov = geom
+                    .slots
+                    .get(slot_pos + 1)
+                    .and_then(|next| next.tab_index)
+                    .is_some_and(|ni| {
+                        items.get(ni).is_some_and(|it| it.active)
+                            || matches!(hover, Some(WinTabHit::Tab(h) | WinTabHit::Close(h)) if h == ni)
+                    });
+                if !tab_hov && slot_pos + 1 < geom.slots.len() && !next_is_active_or_hov {
+                    let div_h = (16.0 * s).min(rect.h - 8.0 * scale).max(6.0);
+                    kit.push_shape(crate::shape::ShapeInstance {
+                        origin: [
+                            (rect.right() + 0.5 * s) as f32,
+                            (rect.y + (rect.h - div_h) * 0.5) as f32,
+                        ],
+                        size: [(1.0 * scale).max(1.0) as f32, div_h as f32],
+                        radius: 0.0,
+                        stroke_w: 0.0,
+                        fill: crate::elements::kit::with_alpha(theme.line(), alpha),
+                        stroke_col: 0,
+                        birth_ms: 0,
+                        anim: 0,
+                        square_corners: 0,
+                    });
+                }
+            }
+
+            let mut text_x = rect.x + 11.0 * s;
+            let dot_color = match item.activity {
+                TabActivity::Running | TabActivity::Progress(_) => {
+                    Some(Role::Accent.at(&theme, 0.95 * alpha))
+                }
+                TabActivity::Succeeded => Some(Role::Ok.at(&theme, 0.92 * alpha)),
+                TabActivity::Failed => Some(Role::Err.at(&theme, 0.95 * alpha)),
+                TabActivity::Idle => None,
+            };
+            if let Some(dot_col) = dot_color
+                && rect.w > 24.0 * s
+            {
+                let dot_s = (5.0 * s).max(5.0);
+                kit.panel(
+                    crate::elements::kit::Rect {
+                        x: text_x,
+                        y: rect.y + (rect.h - dot_s) * 0.5,
+                        w: dot_s,
+                        h: dot_s,
+                    },
+                    dot_s * 0.5,
+                    dot_col,
+                    0,
+                    0.0,
+                );
+                text_x += dot_s + 7.0 * s;
+            }
+
+            let show_close = (item.active || tab_hov || items.len() > 1) && slot.close_rect.is_some();
+            let right_bound = if let Some(cr) = slot.close_rect.filter(|_| show_close) {
+                cr[0] - 4.0 * s
+            } else {
+                rect.right() - 10.0 * s
+            };
+            let max_title_w = (right_bound - text_x).max(0.0);
+            let weight = if item.active {
+                crate::overlay::controls::WEIGHT_MEDIUM
+            } else {
+                crate::elements::kit::WEIGHT_REGULAR
+            };
+            let title_col = if item.active {
+                Role::Fg.at(&theme, 0.96 * alpha)
+            } else if tab_hov {
+                Role::Fg.at(&theme, 0.88 * alpha)
+            } else {
+                Role::Dim.at(&theme, 0.86 * alpha)
+            };
+
+            if max_title_w > 6.0 * s && !item.title.is_empty() {
+                let fitted = fit_tab_title(&mut kit, &item.title, max_title_w, 10.5, weight);
+                if !fitted.is_empty() {
+                    let py = rect.y + (rect.h - lbl_h) * 0.5 + lbl_base;
+                    kit.text(&fitted, [text_x, py], 10.5, weight, title_col);
+                }
+            }
+
+            if show_close
+                && let Some(cr) = slot.close_rect
+            {
+                let c_rect = crate::elements::kit::Rect {
+                    x: cr[0],
+                    y: cr[1],
+                    w: cr[2],
+                    h: cr[3],
+                };
+                if close_hov {
+                    kit.panel(
+                        c_rect,
+                        4.0 * s,
+                        Role::Fg.at(&theme, 0.12 * alpha),
+                        0,
+                        0.0,
+                    );
+                }
+                let xw = kit.text_width("\u{00D7}", 10.5, crate::elements::kit::WEIGHT_REGULAR);
+                let cx = c_rect.x + (c_rect.w - xw) * 0.5;
+                let cy = c_rect.y + (c_rect.h - close_h) * 0.5 + close_base;
+                let cc = if close_hov {
+                    Role::Fg.at(&theme, 0.96 * alpha)
+                } else if item.active || tab_hov {
+                    Role::Dim.at(&theme, 0.82 * alpha)
+                } else {
+                    Role::Dim.at(&theme, 0.55 * alpha)
+                };
+                kit.text(
+                    "\u{00D7}",
+                    [cx, cy],
+                    10.5,
+                    crate::elements::kit::WEIGHT_REGULAR,
+                    cc,
+                );
+            }
+        }
+
+        // Gliding active tab top accent cap (subtle Windows 11 active highlight).
+        if let Some([tx, ty, tw, _]) = active_target_rect {
+            let (ix, iw) = if let Some((fx, fw, start)) = indicator_from
+                && switch_dur > 0.0
+            {
+                let t = ((now - start) / switch_dur).clamp(0.0, 1.0);
+                let ease = 1.0 - (1.0 - t).powi(3);
+                (fx + (tx - fx) * ease, fw + (tw - fw) * ease)
+            } else {
+                (tx, tw)
+            };
+            let bar_h = (2.0 * scale).max(2.0);
+            let bar_w = (iw - 20.0 * s).max(4.0);
+            if iw > 24.0 * s {
+                kit.panel(
+                    crate::elements::kit::Rect {
+                        x: ix + (iw - bar_w) * 0.5,
+                        y: ty + m.hairline,
+                        w: bar_w,
+                        h: bar_h,
+                    },
+                    bar_h * 0.5,
+                    Role::Accent.at(&theme, 0.85),
+                    0,
+                    0.0,
+                );
+            }
+        }
+
+        // Clean borderless Windows Terminal `+` button (long-press or right-click opens shell picker).
+        let plus_rect = crate::elements::kit::Rect {
+            x: geom.plus[0],
+            y: geom.plus[1],
+            w: geom.plus[2],
+            h: geom.plus[3],
+        };
+        let is_hov = hover == Some(WinTabHit::NewTab);
+        let hold_frac = plus_press_start
+            .map(|start| ((now - start) / Self::WIN_PLUS_HOLD_SECONDS).clamp(0.0, 1.0) as f32)
+            .unwrap_or(0.0);
+        if plus_press_start.is_some() {
+            kit.panel(
+                plus_rect,
+                hover_radius,
+                Role::Accent.at(&theme, 0.14 + 0.24 * hold_frac),
+                Role::Accent.at(&theme, 0.45 + 0.40 * hold_frac),
+                m.hairline,
+            );
+        } else if is_hov {
+            kit.panel(
+                plus_rect,
+                hover_radius,
+                Role::Fg.at(&theme, 0.08),
+                0,
+                0.0,
+            );
+        }
+        if hold_frac > 0.0 {
+            let bar_h = (2.0 * scale).max(2.0);
+            kit.panel(
+                crate::elements::kit::Rect {
+                    x: plus_rect.x + 3.0 * s,
+                    y: plus_rect.bottom() - bar_h,
+                    w: ((plus_rect.w - 6.0 * s) * f64::from(hold_frac)).max(bar_h),
+                    h: bar_h,
+                },
+                bar_h * 0.5,
+                Role::Accent.at(&theme, 0.95),
+                0,
+                0.0,
+            );
+        }
+        let sw = kit.text_width("+", 13.0, crate::elements::kit::WEIGHT_REGULAR);
+        let tx = plus_rect.x + (plus_rect.w - sw) * 0.5;
+        let ty = plus_rect.y + (plus_rect.h - btn_h) * 0.5 + btn_base;
+        let ink = if plus_press_start.is_some() {
+            Role::Accent.at(&theme, 0.98)
+        } else if is_hov {
+            Role::Fg.at(&theme, 0.96)
+        } else {
+            Role::Fg.at(&theme, 0.78)
+        };
+        kit.text("+", [tx, ty], 13.0, crate::elements::kit::WEIGHT_REGULAR, ink);
+    }
+}
+
+#[cfg(windows)]
+struct WinCaptionRects {
+    minimize: [f64; 4],
+    maximize: [f64; 4],
+    close: [f64; 4],
+}
+
+#[cfg(windows)]
+fn win_caption_button_rects(
+    viewport_w: f64,
+    header_h: f64,
+    scale: f64,
+) -> Option<WinCaptionRects> {
+    let btn_w = WIN_CAPTION_BUTTON_W_PT * scale;
+    let total_w = btn_w * 3.0;
+    if viewport_w < total_w || header_h <= 0.0 {
+        return None;
+    }
+    let x0 = viewport_w - total_w;
+    Some(WinCaptionRects {
+        minimize: [x0, 0.0, btn_w, header_h],
+        maximize: [x0 + btn_w, 0.0, btn_w, header_h],
+        close: [x0 + btn_w * 2.0, 0.0, btn_w, header_h],
+    })
+}
+
+#[cfg(windows)]
+struct WinTabVisualSlot {
+    tab_index: Option<usize>,
+    closing_idx: Option<usize>,
+    rect: [f64; 4],
+    close_rect: Option<[f64; 4]>,
+    alpha: f64,
+}
+
+#[cfg(windows)]
+struct WinTabStripGeometry {
+    slots: Vec<WinTabVisualSlot>,
+    plus: [f64; 4],
+}
+
+#[cfg(windows)]
+fn win_rect_contains(r: crate::elements::kit::Rect, point: [f64; 2]) -> bool {
+    point[0] >= r.x && point[0] < r.right() && point[1] >= r.y && point[1] < r.bottom()
+}
+
+#[cfg(windows)]
+struct WinPopupLayout {
+    panel: crate::elements::kit::Rect,
+    eyebrow_y: Option<f64>,
+    separators: Vec<f64>,
+    rows: Vec<(usize, crate::elements::kit::Rect)>,
+}
+
+#[cfg(windows)]
+fn next_enabled_popup_index(
+    items: &[WinPopupItem],
+    current: Option<usize>,
+    dir: isize,
+) -> Option<usize> {
+    let n = items.len();
+    if n == 0 || !items.iter().any(|i| i.enabled) {
+        return None;
+    }
+    let start = match current {
+        Some(idx) => idx,
+        None if dir >= 0 => n - 1,
+        None => 0,
+    };
+    for step in 1..=n {
+        let candidate = ((start as isize + dir * step as isize).rem_euclid(n as isize)) as usize;
+        if items[candidate].enabled {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn fit_tab_title(
+    kit: &mut Kit<'_>,
+    title: &str,
+    max_w: f64,
+    size_pt: f64,
+    weight: f64,
+) -> String {
+    if kit.text_width(title, size_pt, weight) <= max_w {
+        return title.to_owned();
+    }
+    let ellipsis = "\u{2026}";
+    if kit.text_width(ellipsis, size_pt, weight) > max_w {
+        return String::new();
+    }
+    let mut end = 0;
+    for (idx, ch) in title.char_indices() {
+        let next = idx + ch.len_utf8();
+        let candidate = format!("{}{}", &title[..next], ellipsis);
+        if kit.text_width(&candidate, size_pt, weight) > max_w {
+            break;
+        }
+        end = next;
+    }
+    format!("{}{}", &title[..end], ellipsis)
 }

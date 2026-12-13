@@ -213,6 +213,8 @@ impl Renderer {
             self.pacer.note_animation(now, 0.0);
         }
         self.advance_settings_button_hover_fade(now);
+        #[cfg(windows)]
+        self.advance_win_tab_animations(now);
         self.poll_settings_file(now);
         // The dock can only hand off the block it owned before this parser pump. Keep
         // that identity independently of the final semantic snapshot: a fast command
@@ -299,6 +301,23 @@ impl Renderer {
             restored_surface_yielded =
                 restoration_surface_may_yield(self.restoration_surface.is_some(), update.changed)
                     && session.has_visible_content();
+            // `OSC 133;A` forgets any previous edit line; restore Windows' local dock
+            // buffer right away so integrated shells keep the Input Field pinned.
+            #[cfg(windows)]
+            if self.local_dock_enabled
+                && !session.is_alternate_screen()
+                && !session.child_exited
+                && session.semantic_phase() != SemanticPhase::Output
+                && session.edit_line().is_none()
+            {
+                let suggestion = mt_core::completion::history_suggestion(
+                    &self.local_dock_buf,
+                    self.local_dock_cursor,
+                    &self.local_dock_history,
+                )
+                .unwrap_or("");
+                session.set_local_edit_line(&self.local_dock_buf, self.local_dock_cursor, suggestion);
+            }
             // The first line-editor report makes the startup prediction real. Flush the
             // bounded typeahead before any bring-up hook so real user bytes keep their
             // order, then change only lifecycle state: Pending and Active reserve the

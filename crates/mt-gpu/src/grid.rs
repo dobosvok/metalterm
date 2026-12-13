@@ -399,6 +399,9 @@ pub const GUTTER_WIDTH_POINTS: f64 = 2.0;
 /// The window uses `FullSizeContentView` so the chrome can be ours rather than
 /// AppKit's, which means the content view covers the titlebar too. Without these insets
 /// the first grid row renders under the traffic lights.
+#[cfg(windows)]
+pub const TITLEBAR_POINTS: f64 = 38.0;
+#[cfg(not(windows))]
 pub const TITLEBAR_POINTS: f64 = 28.0;
 
 /// Product calibration for chrome. A user-facing U of 1.0 intentionally renders at
