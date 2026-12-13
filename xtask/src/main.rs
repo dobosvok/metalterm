@@ -387,21 +387,15 @@ fn make_universal_binary(executables: &[PathBuf], output: &Path) -> Result<(), S
 }
 
 fn verify_universal_binary(binary: &Path) -> Result<(), String> {
-    run(
-        "lipo",
-        &[
-            binary.as_os_str(),
-            "-verify_arch".as_ref(),
-            "arm64".as_ref(),
-            "x86_64".as_ref(),
-        ],
-    )
-    .map_err(|e| {
-        format!(
-            "{} is not universal (arm64 + x86_64): {e}",
-            binary.display()
-        )
-    })
+    for arch in ["arm64", "x86_64"] {
+        run("lipo", &[binary.as_os_str(), "-verify_arch".as_ref(), arch.as_ref()]).map_err(|e| {
+            format!(
+                "{} is not universal (arm64 + x86_64): {e}",
+                binary.display()
+            )
+        })?;
+    }
+    Ok(())
 }
 
 /// Every executable nested in the distributed app must be able to follow the root process

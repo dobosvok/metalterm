@@ -23,9 +23,9 @@ mod services;
 #[cfg(target_os = "macos")]
 pub mod settings_ui;
 #[cfg(target_os = "macos")]
-mod settings_window;
+pub mod settings_window;
 #[cfg(target_os = "macos")]
-mod split;
+pub mod split;
 #[cfg(target_os = "macos")]
 mod tab_controller;
 #[cfg(target_os = "macos")]

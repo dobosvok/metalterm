@@ -1651,7 +1651,7 @@ fn start_nvim(pane: &TerminalView) -> Result<PathBuf, String> {
         &format!(
             "cd {} && stty size > pre-exec-size && command {} -u {} -i NONE -n --noplugin\r",
             shell_quote(&scratch),
-            shell_quote(binary),
+            shell_quote(&binary),
             shell_quote(&config)
         ),
     );

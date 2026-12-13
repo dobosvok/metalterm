@@ -14,7 +14,6 @@ use crate::gpu::{Gpu, GpuError};
 use crate::tiles;
 
 type Texture = Retained<ProtocolObject<dyn MTLTexture>>;
-type Pipeline = Retained<ProtocolObject<dyn MTLRenderPipelineState>>;
 
 /// The seventeen baked tiles as GPU textures. One set per process.
 #[derive(Clone)]
@@ -106,7 +105,7 @@ impl MaterialTiles {
 
 pub(super) fn encode_substrate(
     enc: &ProtocolObject<dyn MTLRenderCommandEncoder>,
-    pipeline: &Pipeline,
+    pipeline: &ProtocolObject<dyn MTLRenderPipelineState>,
     tiles: &MaterialTiles,
     uniforms: &SubstrateUniforms,
 ) -> u32 {
