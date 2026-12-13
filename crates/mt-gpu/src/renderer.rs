@@ -2214,6 +2214,12 @@ pub struct Renderer {
     #[cfg(windows)]
     win_caption_hover: Option<WinCaptionButton>,
     #[cfg(windows)]
+    win_caption_pressed: Option<WinCaptionButton>,
+    #[cfg(windows)]
+    win_window_active: bool,
+    #[cfg(windows)]
+    win_tab_drag: Option<(usize, f64)>,
+    #[cfg(windows)]
     win_maximized: bool,
 }
 

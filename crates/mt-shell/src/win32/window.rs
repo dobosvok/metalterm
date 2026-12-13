@@ -8,7 +8,10 @@ use mt_gpu::{
     WinCaptionButton, WinPopupItem, WinTabHit, WinTabItem,
 };
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::{ScreenToClient, ValidateRect};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, ScreenToClient,
+    ValidateRect,
+};
 use windows::Win32::System::Diagnostics::Debug::MessageBeep;
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::Input::Ime::{
@@ -17,22 +20,28 @@ use windows::Win32::UI::Input::Ime::{
     ImmSetCandidateWindow, ImmSetCompositionWindow,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetDoubleClickTime, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
-    VK_CONTROL, VK_MENU, VK_SHIFT,
+    GetDoubleClickTime, ReleaseCapture, SetCapture, TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT,
+    TrackMouseEvent, VK_CONTROL, VK_MENU, VK_SHIFT,
 };
-use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP, ShellExecuteW};
+use windows::Win32::UI::Shell::{
+    ABE_BOTTOM, ABE_LEFT, ABE_RIGHT, ABE_TOP, ABM_GETAUTOHIDEBAREX, ABM_GETSTATE, ABS_AUTOHIDE,
+    APPBARDATA, DragAcceptFiles, DragFinish, DragQueryFileW, HDROP, SHAppBarMessage, ShellExecuteW,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect,
-    GetWindowLongPtrW, GWLP_USERDATA, HTCAPTION, HTCLIENT, HTTOP, HTTOPLEFT, HTTOPRIGHT,
-    IDC_ARROW, IDC_HAND, IDC_IBEAM, IsZoomed, KillTimer, LoadCursorW, NCCALCSIZE_PARAMS,
-    PostMessageW, PostQuitMessage, SM_CXFRAME, SM_CXPADDEDBORDER, SM_CYFRAME, SW_MAXIMIZE,
-    SW_MINIMIZE, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SetCursor, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, WHEEL_DELTA, WM_APP,
-    WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES,
+    CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DestroyWindow, EnableMenuItem, GetClientRect,
+    GetSystemMenu, GetWindowLongPtrW, GWLP_USERDATA, HTCAPTION, HTCLIENT, HTCLOSE, HTMAXBUTTON,
+    HTMINBUTTON, HTTOP, HTTOPLEFT, HTTOPRIGHT, IDC_ARROW, IDC_HAND, IDC_IBEAM, IsZoomed, KillTimer,
+    LoadCursorW, MF_BYCOMMAND, MF_ENABLED, MF_GRAYED, NCCALCSIZE_PARAMS, PostMessageW,
+    PostQuitMessage, SC_MAXIMIZE, SC_MINIMIZE, SC_MOVE, SC_RESTORE, SC_SIZE, SM_CXPADDEDBORDER,
+    SM_CYSIZEFRAME, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
+    SWP_NOACTIVATE, SWP_NOZORDER, SetCursor, SetTimer, SetWindowLongPtrW, SetWindowPos,
+    SetWindowTextW, ShowWindow, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, WHEEL_DELTA,
+    WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES,
     WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION,
     WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCCREATE,
-    WM_NCHITTEST, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SIZE,
+    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCACTIVATE, WM_NCCALCSIZE,
+    WM_NCCREATE, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMOUSEMOVE, WM_NCRBUTTONUP,
+    WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SIZE, WM_SYSCOMMAND,
     WM_SYSKEYDOWN, WM_TIMER,
 };
 use windows_core::{HSTRING, PCWSTR};
@@ -49,7 +58,9 @@ pub const WM_APP_SETTINGS_CHANGED: u32 = WM_APP + 3;
 const SIZEMOVE_TIMER_ID: usize = 1;
 const PLUS_HOLD_TIMER_ID: usize = 2;
 const PLUS_LONG_PRESS_MS: u32 = 320;
+const WM_NCMOUSELEAVE_MSG: u32 = 0x02A2;
 const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
+const AUTOHIDE_TASKBAR_SIZE: i32 = 2;
 
 const AUTOSCROLL_MIN_LINES: f64 = 3.0;
 const AUTOSCROLL_MAX_LINES: f64 = 90.0;
@@ -63,6 +74,10 @@ const CMD_FIND: u32 = 5;
 const CMD_PALETTE: u32 = 6;
 const CMD_SETTINGS: u32 = 7;
 const CMD_TOGGLE_DOCK: u32 = 8;
+const CMD_TAB_DUPLICATE: u32 = 20;
+const CMD_TAB_CLOSE: u32 = 21;
+const CMD_TAB_CLOSE_OTHERS: u32 = 22;
+const CMD_TAB_CLOSE_RIGHT: u32 = 23;
 const CMD_SHELL_BASE: u32 = 100;
 
 fn autoscroll_lines_per_second(overshoot: f64) -> f64 {
@@ -95,6 +110,14 @@ fn quote_shell_path(path: &str) -> String {
     out
 }
 
+#[derive(Clone, Copy, Debug)]
+struct WinTabDragState {
+    tab_idx: usize,
+    start_x: f64,
+    grab_offset_x: f64,
+    dragging: bool,
+}
+
 pub struct WindowState {
     hwnd: HWND,
     ctx: Rc<GpuContext>,
@@ -117,13 +140,20 @@ pub struct WindowState {
     hovered_settings_button: bool,
     hovered_tab: Option<WinTabHit>,
     hovered_caption: Option<WinCaptionButton>,
+    pressed_caption: Option<WinCaptionButton>,
     hovered_popup_item: bool,
     tracking_mouse: bool,
+    tracking_nc_mouse: bool,
+    window_active: bool,
     tab_labels: Vec<String>,
     tab_ids: Vec<u64>,
+    tab_shells: Vec<Option<String>>,
     next_tab_id: u64,
     plus_press_start: Option<f64>,
     plus_menu_opened: bool,
+    tab_drag: Option<WinTabDragState>,
+    middle_close_tab: Option<usize>,
+    popup_tab_index: Option<usize>,
     popup_shells: Vec<String>,
     wheel_accum: i32,
     in_size_move: bool,
@@ -212,13 +242,20 @@ impl WindowState {
             hovered_settings_button: false,
             hovered_tab: None,
             hovered_caption: None,
+            pressed_caption: None,
             hovered_popup_item: false,
             tracking_mouse: false,
+            tracking_nc_mouse: false,
+            window_active: true,
             tab_labels: vec![shell_display_label(None)],
             tab_ids: vec![1],
+            tab_shells: vec![None],
             next_tab_id: 2,
             plus_press_start: None,
             plus_menu_opened: false,
+            tab_drag: None,
+            middle_close_tab: None,
+            popup_tab_index: None,
             popup_shells: Vec::new(),
             wheel_accum: 0,
             in_size_move: false,
@@ -285,11 +322,16 @@ impl WindowState {
                 if idx < self.tab_ids.len() {
                     self.tab_ids.remove(idx);
                 }
+                if idx < self.tab_shells.len() {
+                    self.tab_shells.remove(idx);
+                }
                 if self.active >= self.tabs.len() {
                     self.active = self.tabs.len() - 1;
                 } else if idx < self.active {
                     self.active -= 1;
                 }
+                self.cancel_tab_drag(now, false);
+                self.middle_close_tab = None;
                 self.active_mut()
                     .animate_win_tab_close(idx, closed_title, was_active, now);
             } else {
@@ -393,8 +435,12 @@ impl WindowState {
         self.active = target;
         self.hovered_tab = None;
         self.hovered_caption = None;
+        self.pressed_caption = None;
+        let window_active = self.window_active;
         self.active_mut().set_win_tab_hover(None, now);
         self.active_mut().set_win_caption_hover(None, now);
+        self.active_mut().set_win_caption_pressed(None, now);
+        self.active_mut().set_win_window_active(window_active, now);
         self.active_mut().set_win_maximized(maximized, now);
         self.sync_title();
         self.sync_tabs_chrome(now);
@@ -409,26 +455,62 @@ impl WindowState {
         }
     }
 
+    fn cancel_tab_drag(&mut self, now: f64, release_capture: bool) {
+        if self.tab_drag.take().is_some() {
+            if release_capture {
+                let _ = unsafe { ReleaseCapture() };
+            }
+            for tab in &mut self.tabs {
+                tab.set_win_tab_drag(None, now);
+            }
+        }
+    }
+
+    fn move_tab(&mut self, from: usize, to: usize, now: f64) {
+        if from >= self.tabs.len() || to >= self.tabs.len() || from == to {
+            return;
+        }
+        let tab = self.tabs.remove(from);
+        let label = self.tab_labels.remove(from);
+        let id = self.tab_ids.remove(from);
+        let shell = self.tab_shells.remove(from);
+        self.tabs.insert(to, tab);
+        self.tab_labels.insert(to, label);
+        self.tab_ids.insert(to, id);
+        self.tab_shells.insert(to, shell);
+        self.active = to;
+        self.sync_title();
+        self.sync_tabs_chrome(now);
+    }
+
     fn new_tab(&mut self, now: f64) {
         self.new_tab_with_shell(None, now);
     }
 
     fn new_tab_with_shell(&mut self, shell: Option<&str>, now: f64) {
+        self.new_tab_with_shell_at(shell, self.tabs.len(), now);
+    }
+
+    fn new_tab_with_shell_at(&mut self, shell: Option<&str>, insert_idx: usize, now: f64) {
         let Ok(mut renderer) = Renderer::new(Rc::clone(&self.ctx), self.scale) else {
             return;
         };
+        self.cancel_tab_drag(now, true);
         let from_rect = self.active().win_tab_rect(self.active);
         let id = self.next_tab_id;
         self.next_tab_id += 1;
         renderer.resize(f64::from(self.width), f64::from(self.height), self.scale);
         renderer.set_win_maximized(unsafe { IsZoomed(self.hwnd) }.as_bool(), now);
+        renderer.set_win_window_active(self.window_active, now);
         renderer.start_clock(now);
         renderer.start_session_with_shell(shell);
         renderer.pacer.wake_once(now);
-        self.tabs.push(renderer);
-        self.tab_labels.push(shell_display_label(shell));
-        self.tab_ids.push(id);
-        self.active = self.tabs.len() - 1;
+        let pos = insert_idx.min(self.tabs.len());
+        self.tabs.insert(pos, renderer);
+        self.tab_labels.insert(pos, shell_display_label(shell));
+        self.tab_ids.insert(pos, id);
+        self.tab_shells.insert(pos, shell.map(str::to_owned));
+        self.active = pos;
         self.sync_title();
         self.sync_tabs_chrome(now);
         self.active_mut().animate_win_tab_open(id, now);
@@ -452,6 +534,8 @@ impl WindowState {
         if idx >= self.tabs.len() {
             return;
         }
+        self.cancel_tab_drag(now, true);
+        self.middle_close_tab = None;
         self.hovered_popup_item = false;
         self.active_mut().close_win_popup(now);
         let closed_title = self.tab_title_at(idx);
@@ -468,6 +552,9 @@ impl WindowState {
         if idx < self.tab_ids.len() {
             self.tab_ids.remove(idx);
         }
+        if idx < self.tab_shells.len() {
+            self.tab_shells.remove(idx);
+        }
         if self.active >= self.tabs.len() {
             self.active = self.tabs.len() - 1;
         } else if idx < self.active {
@@ -482,11 +569,71 @@ impl WindowState {
             .animate_win_tab_close(idx, closed_title, was_active, now);
     }
 
+    fn close_other_tabs(&mut self, keep_idx: usize, now: f64) {
+        if keep_idx >= self.tabs.len() || self.tabs.len() <= 1 {
+            return;
+        }
+        self.cancel_tab_drag(now, true);
+        self.middle_close_tab = None;
+        self.hovered_popup_item = false;
+        for (i, tab) in self.tabs.iter_mut().enumerate() {
+            tab.close_win_popup(now);
+            if i != keep_idx {
+                tab.close_session();
+            }
+        }
+        let kept_tab = self.tabs.swap_remove(keep_idx);
+        let kept_label = self.tab_labels.swap_remove(keep_idx);
+        let kept_id = self.tab_ids.swap_remove(keep_idx);
+        let kept_shell = self.tab_shells.swap_remove(keep_idx);
+        self.tabs.clear();
+        self.tabs.push(kept_tab);
+        self.tab_labels.clear();
+        self.tab_labels.push(kept_label);
+        self.tab_ids.clear();
+        self.tab_ids.push(kept_id);
+        self.tab_shells.clear();
+        self.tab_shells.push(kept_shell);
+        self.active = 0;
+        self.hovered_tab = None;
+        self.active_mut().set_win_tab_hover(None, now);
+        self.active_mut().pacer.wake_once(now);
+        self.sync_title();
+        self.sync_tabs_chrome(now);
+    }
+
+    fn close_tabs_to_right(&mut self, keep_idx: usize, now: f64) {
+        if keep_idx + 1 >= self.tabs.len() {
+            return;
+        }
+        self.cancel_tab_drag(now, true);
+        self.middle_close_tab = None;
+        self.hovered_popup_item = false;
+        self.active_mut().close_win_popup(now);
+        for tab in &mut self.tabs[keep_idx + 1..] {
+            tab.close_session();
+        }
+        let target_len = keep_idx + 1;
+        self.tabs.truncate(target_len);
+        self.tab_labels.truncate(target_len);
+        self.tab_ids.truncate(target_len);
+        self.tab_shells.truncate(target_len);
+        if self.active >= self.tabs.len() {
+            self.active = self.tabs.len() - 1;
+        }
+        self.hovered_tab = None;
+        self.active_mut().set_win_tab_hover(None, now);
+        self.active_mut().pacer.wake_once(now);
+        self.sync_title();
+        self.sync_tabs_chrome(now);
+    }
+
     fn close_active_tab(&mut self, now: f64) {
         self.close_tab_at(self.active, now);
     }
 
     fn handle_popup_command(&mut self, id: u32, now: f64) {
+        let popup_tab = self.popup_tab_index.take();
         match id {
             CMD_COPY => self.copy_selection(now),
             CMD_PASTE => self.paste_clipboard(now),
@@ -496,6 +643,23 @@ impl WindowState {
             CMD_FIND => self.active_mut().toggle_overlay(OverlayKind::Find, now),
             CMD_PALETTE => self.active_mut().toggle_overlay(OverlayKind::Palette, now),
             CMD_SETTINGS => self.open_settings_window(),
+            CMD_TAB_DUPLICATE => {
+                let idx = popup_tab.unwrap_or(self.active).min(self.tabs.len().saturating_sub(1));
+                let shell = self.tab_shells.get(idx).cloned().flatten();
+                self.new_tab_with_shell_at(shell.as_deref(), (idx + 1).min(self.tabs.len()), now);
+            }
+            CMD_TAB_CLOSE => {
+                let idx = popup_tab.unwrap_or(self.active);
+                self.close_tab_at(idx, now);
+            }
+            CMD_TAB_CLOSE_OTHERS => {
+                let idx = popup_tab.unwrap_or(self.active);
+                self.close_other_tabs(idx, now);
+            }
+            CMD_TAB_CLOSE_RIGHT => {
+                let idx = popup_tab.unwrap_or(self.active);
+                self.close_tabs_to_right(idx, now);
+            }
             id if id >= CMD_SHELL_BASE => {
                 if let Some(cmd) = self.popup_shells.get((id - CMD_SHELL_BASE) as usize).cloned() {
                     self.new_tab_with_shell(Some(&cmd), now);
@@ -507,6 +671,7 @@ impl WindowState {
 
     fn show_shell_picker_menu(&mut self, now: f64) {
         self.cancel_plus_press(now);
+        self.popup_tab_index = None;
         let shells = mt_core::available_windows_shells();
         let default_label = shell_display_label(None);
         self.popup_shells = shells.iter().map(|p| p.command.clone()).collect();
@@ -534,6 +699,55 @@ impl WindowState {
             items,
             now,
         );
+    }
+
+    fn show_tab_context_menu(&mut self, idx: usize, click_pt: [f64; 2], now: f64) {
+        if idx >= self.tabs.len() {
+            return;
+        }
+        self.popup_tab_index = Some(idx);
+        let items = vec![
+            WinPopupItem {
+                id: CMD_TAB_DUPLICATE,
+                label: "Duplicate Tab".to_owned(),
+                shortcut: None,
+                enabled: true,
+                separator_before: false,
+                accent_dot: false,
+            },
+            WinPopupItem {
+                id: CMD_TAB_CLOSE,
+                label: "Close Tab".to_owned(),
+                shortcut: Some("Ctrl+Shift+W".to_owned()),
+                enabled: true,
+                separator_before: true,
+                accent_dot: false,
+            },
+            WinPopupItem {
+                id: CMD_TAB_CLOSE_OTHERS,
+                label: "Close Other Tabs".to_owned(),
+                shortcut: None,
+                enabled: self.tabs.len() > 1,
+                separator_before: false,
+                accent_dot: false,
+            },
+            WinPopupItem {
+                id: CMD_TAB_CLOSE_RIGHT,
+                label: "Close Tabs to the Right".to_owned(),
+                shortcut: None,
+                enabled: idx + 1 < self.tabs.len(),
+                separator_before: false,
+                accent_dot: false,
+            },
+        ];
+        let anchor = if let Some([x, y, _, h]) = self.active().win_tab_rect(idx) {
+            [x, y + h + 4.0 * self.scale]
+        } else {
+            click_pt
+        };
+        self.hovered_popup_item = false;
+        self.active_mut()
+            .open_win_popup(anchor, Some("TAB".to_owned()), items, now);
     }
 
     fn copy_selection(&mut self, now: f64) {
@@ -906,7 +1120,20 @@ impl WindowState {
                 }
                 if let Some(hit) = self.active().win_tab_hit_test([f64::from(x), f64::from(y)]) {
                     match hit {
-                        WinTabHit::Tab(idx) => self.switch_to_tab(idx, now),
+                        WinTabHit::Tab(idx) => {
+                            self.switch_to_tab(idx, now);
+                            if self.tabs.len() > 1
+                                && let Some(rect) = self.active().win_tab_rect(idx)
+                            {
+                                self.tab_drag = Some(WinTabDragState {
+                                    tab_idx: idx,
+                                    start_x: f64::from(x),
+                                    grab_offset_x: f64::from(x) - rect[0],
+                                    dragging: false,
+                                });
+                                unsafe { SetCapture(self.hwnd) };
+                            }
+                        }
                         WinTabHit::Close(idx) => self.close_tab_at(idx, now),
                         WinTabHit::NewTab => {
                             self.plus_press_start = Some(now);
@@ -968,6 +1195,9 @@ impl WindowState {
                 } else {
                     self.active_mut().clear_selection(now);
                 }
+            } else if self.tab_drag.is_some() {
+                self.cancel_tab_drag(now, true);
+                return;
             } else if self.plus_press_start.is_some() {
                 let on_plus = self.active().win_tab_hit_test([f64::from(x), f64::from(y)])
                     == Some(WinTabHit::NewTab);
@@ -986,18 +1216,38 @@ impl WindowState {
                     self.active_mut().update_selection(cell, now);
                 }
             }
-        } else if button == Button::Middle && pressed {
-            if let Some(WinTabHit::Tab(idx) | WinTabHit::Close(idx)) =
-                self.active().win_tab_hit_test([f64::from(x), f64::from(y)])
-            {
-                self.close_tab_at(idx, now);
+        } else if button == Button::Middle {
+            if pressed {
+                if let Some(WinTabHit::Tab(idx) | WinTabHit::Close(idx)) =
+                    self.active().win_tab_hit_test([f64::from(x), f64::from(y)])
+                {
+                    self.middle_close_tab = Some(idx);
+                    unsafe { SetCapture(self.hwnd) };
+                    return;
+                }
+            } else if let Some(idx) = self.middle_close_tab.take() {
+                let _ = unsafe { ReleaseCapture() };
+                if matches!(
+                    self.active().win_tab_hit_test([f64::from(x), f64::from(y)]),
+                    Some(WinTabHit::Tab(h) | WinTabHit::Close(h)) if h == idx
+                ) {
+                    self.close_tab_at(idx, now);
+                }
                 return;
             }
         } else if button == Button::Right && pressed {
-            if self.active().win_tab_hit_test([f64::from(x), f64::from(y)]) == Some(WinTabHit::NewTab) {
-                self.show_shell_picker_menu(now);
-                return;
+            match self.active().win_tab_hit_test([f64::from(x), f64::from(y)]) {
+                Some(WinTabHit::NewTab) => {
+                    self.show_shell_picker_menu(now);
+                    return;
+                }
+                Some(WinTabHit::Tab(idx) | WinTabHit::Close(idx)) => {
+                    self.show_tab_context_menu(idx, [f64::from(x), f64::from(y)], now);
+                    return;
+                }
+                None => {}
             }
+            self.popup_tab_index = None;
             match self.active().secondary_click_action() {
                 SecondaryClickAction::OpenNativeMenu => {
                     self.show_context_menu([f64::from(x), f64::from(y)], now);
@@ -1061,6 +1311,41 @@ impl WindowState {
         }
 
         let pt = [f64::from(x), f64::from(y)];
+        if let Some(idx) = self.middle_close_tab {
+            let still_inside = matches!(
+                self.active().win_tab_hit_test(pt),
+                Some(WinTabHit::Tab(h) | WinTabHit::Close(h)) if h == idx
+            );
+            if !still_inside {
+                self.middle_close_tab = None;
+                let _ = unsafe { ReleaseCapture() };
+            }
+        }
+        if let Some(mut drag) = self.tab_drag {
+            if !drag.dragging && (pt[0] - drag.start_x).abs() >= 6.0 * self.scale {
+                drag.dragging = true;
+            }
+            if drag.dragging
+                && let Some(rect) = self.active().win_tab_rect(drag.tab_idx)
+            {
+                let desired_x = pt[0] - drag.grab_offset_x;
+                let center_x = desired_x + rect[2] * 0.5;
+                if let Some(target_idx) = self.active().win_tab_drop_index(center_x)
+                    && target_idx != drag.tab_idx
+                {
+                    self.move_tab(drag.tab_idx, target_idx, now);
+                    drag.tab_idx = target_idx;
+                }
+                let updated_x = self
+                    .active()
+                    .win_tab_rect(drag.tab_idx)
+                    .map_or(rect[0], |r| r[0]);
+                let dx = (pt[0] - drag.grab_offset_x) - updated_x;
+                self.active_mut().set_win_tab_drag(Some((drag.tab_idx, dx)), now);
+            }
+            self.tab_drag = Some(drag);
+            return;
+        }
         let over_cap = self.active().win_caption_hit_test(pt);
         if over_cap != self.hovered_caption {
             self.hovered_caption = over_cap;
@@ -1308,21 +1593,140 @@ impl WindowState {
         self.active_mut().send_input(s.as_bytes(), now, false);
     }
 
+    fn caption_from_ht(ht: usize) -> Option<WinCaptionButton> {
+        match ht as u32 {
+            HTMINBUTTON => Some(WinCaptionButton::Minimize),
+            HTMAXBUTTON => Some(WinCaptionButton::Maximize),
+            HTCLOSE => Some(WinCaptionButton::Close),
+            _ => None,
+        }
+    }
+
+    fn open_system_menu(&self, sx: i32, sy: i32) {
+        let menu = unsafe { GetSystemMenu(self.hwnd, false) };
+        if menu.is_invalid() {
+            return;
+        }
+        let zoomed = unsafe { IsZoomed(self.hwnd) }.as_bool();
+        unsafe {
+            let _ = EnableMenuItem(
+                menu,
+                SC_RESTORE,
+                MF_BYCOMMAND | if zoomed { MF_ENABLED } else { MF_GRAYED },
+            );
+            let _ = EnableMenuItem(
+                menu,
+                SC_MOVE,
+                MF_BYCOMMAND | if zoomed { MF_GRAYED } else { MF_ENABLED },
+            );
+            let _ = EnableMenuItem(
+                menu,
+                SC_SIZE,
+                MF_BYCOMMAND | if zoomed { MF_GRAYED } else { MF_ENABLED },
+            );
+            let _ = EnableMenuItem(
+                menu,
+                SC_MAXIMIZE,
+                MF_BYCOMMAND | if zoomed { MF_GRAYED } else { MF_ENABLED },
+            );
+        }
+        let cmd = unsafe {
+            TrackPopupMenu(
+                menu,
+                TPM_RETURNCMD | TPM_RIGHTBUTTON,
+                sx,
+                sy,
+                Some(0),
+                self.hwnd,
+                None,
+            )
+        };
+        if cmd.0 != 0 {
+            let _ = unsafe {
+                PostMessageW(
+                    Some(self.hwnd),
+                    WM_SYSCOMMAND,
+                    WPARAM(cmd.0 as usize),
+                    LPARAM(0),
+                )
+            };
+        }
+    }
+
     fn handle_message(&mut self, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
         match msg {
+            WM_NCACTIVATE => {
+                let active = (wparam.0 & 0xFFFF) != 0;
+                let now = current_time();
+                self.window_active = active;
+                if !active {
+                    self.hovered_caption = None;
+                    self.pressed_caption = None;
+                }
+                for tab in &mut self.tabs {
+                    tab.set_win_window_active(active, now);
+                    if !active {
+                        tab.set_win_caption_hover(None, now);
+                        tab.set_win_caption_pressed(None, now);
+                    }
+                }
+                None
+            }
             WM_NCCALCSIZE => {
                 if wparam.0 != 0 && lparam.0 != 0 {
                     let params = unsafe { &mut *(lparam.0 as *mut NCCALCSIZE_PARAMS) };
-                    let dpi = unsafe { GetDpiForWindow(self.hwnd) };
-                    let dpi = if dpi == 0 { 96 } else { dpi };
-                    let pad = unsafe { GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi) };
-                    let fx = unsafe { GetSystemMetricsForDpi(SM_CXFRAME, dpi) } + pad;
-                    let fy = unsafe { GetSystemMetricsForDpi(SM_CYFRAME, dpi) } + pad;
-                    params.rgrc[0].left += fx;
-                    params.rgrc[0].right -= fx;
-                    params.rgrc[0].bottom -= fy;
-                    if unsafe { IsZoomed(self.hwnd) }.as_bool() {
-                        params.rgrc[0].top += fy;
+                    let original_top = params.rgrc[0].top;
+                    let ret = unsafe { DefWindowProcW(self.hwnd, msg, wparam, lparam) };
+                    if ret.0 != 0 {
+                        return Some(ret);
+                    }
+                    params.rgrc[0].top = original_top;
+                    let zoomed = unsafe { IsZoomed(self.hwnd) }.as_bool();
+                    if zoomed {
+                        let dpi = unsafe { GetDpiForWindow(self.hwnd) };
+                        let dpi = if dpi == 0 { 96 } else { dpi };
+                        let resize_h = unsafe { GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi) }
+                            + unsafe { GetSystemMetricsForDpi(SM_CYSIZEFRAME, dpi) };
+                        params.rgrc[0].top += resize_h;
+
+                        // Shrink edge by 2 px on auto-hide taskbar edges so mouseover still reveals taskbar.
+                        let mon = unsafe { MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST) };
+                        if !mon.is_invalid() {
+                            let mut mon_info = MONITORINFO {
+                                cbSize: size_of::<MONITORINFO>() as u32,
+                                ..Default::default()
+                            };
+                            if unsafe { GetMonitorInfoW(mon, &mut mon_info) }.as_bool() {
+                                let mut abd = APPBARDATA {
+                                    cbSize: size_of::<APPBARDATA>() as u32,
+                                    ..Default::default()
+                                };
+                                let state = unsafe { SHAppBarMessage(ABM_GETSTATE, &mut abd) } as u32;
+                                if (state & ABS_AUTOHIDE) != 0 {
+                                    let has_bar = |edge: u32| -> bool {
+                                        let mut data = APPBARDATA {
+                                            cbSize: size_of::<APPBARDATA>() as u32,
+                                            uEdge: edge,
+                                            rc: mon_info.rcMonitor,
+                                            ..Default::default()
+                                        };
+                                        unsafe { SHAppBarMessage(ABM_GETAUTOHIDEBAREX, &mut data) != 0 }
+                                    };
+                                    if has_bar(ABE_TOP) {
+                                        params.rgrc[0].top += AUTOHIDE_TASKBAR_SIZE;
+                                    }
+                                    if has_bar(ABE_BOTTOM) {
+                                        params.rgrc[0].bottom -= AUTOHIDE_TASKBAR_SIZE;
+                                    }
+                                    if has_bar(ABE_LEFT) {
+                                        params.rgrc[0].left += AUTOHIDE_TASKBAR_SIZE;
+                                    }
+                                    if has_bar(ABE_RIGHT) {
+                                        params.rgrc[0].right -= AUTOHIDE_TASKBAR_SIZE;
+                                    }
+                                }
+                            }
+                        }
                     }
                     Some(LRESULT(0))
                 } else {
@@ -1330,35 +1734,159 @@ impl WindowState {
                 }
             }
             WM_NCHITTEST => {
+                let orig = unsafe { DefWindowProcW(self.hwnd, msg, wparam, lparam) };
+                if orig.0 != HTCLIENT as isize {
+                    return Some(orig);
+                }
                 let (sx, sy) = Self::point_from_lparam(lparam);
                 let mut pt = POINT { x: sx, y: sy };
                 let _ = unsafe { ScreenToClient(self.hwnd, &mut pt) };
                 let zoomed = unsafe { IsZoomed(self.hwnd) }.as_bool();
-                if !zoomed {
-                    let edge = (5.0 * self.scale).round() as i32;
-                    if pt.y >= 0 && pt.y < edge {
-                        let code = if pt.x < edge {
-                            HTTOPLEFT
-                        } else if pt.x >= self.width as i32 - edge {
-                            HTTOPRIGHT
-                        } else {
-                            HTTOP
-                        };
-                        return Some(LRESULT(code as isize));
-                    }
-                }
                 let header_h = self.active().win_header_height();
                 if pt.y >= 0 && f64::from(pt.y) < header_h {
                     let c_pt = [f64::from(pt.x), f64::from(pt.y)];
                     if self.active().win_popup_open()
                         || self.active().overlay_kind() != OverlayKind::None
-                        || self.active().win_caption_hit_test(c_pt).is_some()
-                        || self.active().settings_button_hit_test(c_pt)
+                    {
+                        return Some(LRESULT(HTCLIENT as isize));
+                    }
+                    if let Some(cap) = self.active().win_caption_hit_test(c_pt) {
+                        let code = match cap {
+                            WinCaptionButton::Minimize => HTMINBUTTON,
+                            WinCaptionButton::Maximize => HTMAXBUTTON,
+                            WinCaptionButton::Close => HTCLOSE,
+                        };
+                        return Some(LRESULT(code as isize));
+                    }
+                    if !zoomed {
+                        let edge = (5.0 * self.scale).round() as i32;
+                        if pt.y < edge {
+                            let code = if pt.x < edge {
+                                HTTOPLEFT
+                            } else if pt.x >= self.width as i32 - edge {
+                                HTTOPRIGHT
+                            } else {
+                                HTTOP
+                            };
+                            return Some(LRESULT(code as isize));
+                        }
+                    }
+                    if self.active().settings_button_hit_test(c_pt)
                         || self.active().win_tab_hit_test(c_pt).is_some()
                     {
                         return Some(LRESULT(HTCLIENT as isize));
                     }
                     return Some(LRESULT(HTCAPTION as isize));
+                }
+                Some(LRESULT(HTCLIENT as isize))
+            }
+            WM_NCMOUSEMOVE => {
+                let now = current_time();
+                if let Some(cap) = Self::caption_from_ht(wparam.0) {
+                    if self.hovered_settings_button {
+                        self.hovered_settings_button = false;
+                        self.active_mut().set_settings_button_hovered(false, now);
+                    }
+                    if self.hovered_tab.is_some() {
+                        self.hovered_tab = None;
+                        self.active_mut().set_win_tab_hover(None, now);
+                    }
+                    if self.hovered_caption != Some(cap) {
+                        self.hovered_caption = Some(cap);
+                        self.active_mut().set_win_caption_hover(Some(cap), now);
+                    }
+                    if !self.tracking_nc_mouse {
+                        let mut tme = TRACKMOUSEEVENT {
+                            cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                            dwFlags: TME_LEAVE | TME_NONCLIENT,
+                            hwndTrack: self.hwnd,
+                            dwHoverTime: 0,
+                        };
+                        if unsafe { TrackMouseEvent(&mut tme) }.is_ok() {
+                            self.tracking_nc_mouse = true;
+                        }
+                    }
+                    return Some(LRESULT(0));
+                }
+                if self.hovered_caption.is_some() {
+                    self.hovered_caption = None;
+                    self.active_mut().set_win_caption_hover(None, now);
+                }
+                None
+            }
+            WM_NCMOUSELEAVE_MSG => {
+                self.tracking_nc_mouse = false;
+                let now = current_time();
+                if self.hovered_caption.is_some() {
+                    self.hovered_caption = None;
+                    self.active_mut().set_win_caption_hover(None, now);
+                }
+                if self.pressed_caption.is_some() {
+                    self.pressed_caption = None;
+                    self.active_mut().set_win_caption_pressed(None, now);
+                }
+                Some(LRESULT(0))
+            }
+            WM_NCLBUTTONDOWN => {
+                let now = current_time();
+                if let Some(cap) = Self::caption_from_ht(wparam.0) {
+                    self.pressed_caption = Some(cap);
+                    self.active_mut().set_win_caption_pressed(Some(cap), now);
+                    return Some(LRESULT(0));
+                }
+                None
+            }
+            WM_NCLBUTTONUP => {
+                let now = current_time();
+                if let Some(cap) = Self::caption_from_ht(wparam.0) {
+                    let fire = self.pressed_caption.take() == Some(cap);
+                    self.active_mut().set_win_caption_pressed(None, now);
+                    if fire {
+                        match cap {
+                            WinCaptionButton::Minimize => {
+                                let _ = unsafe {
+                                    PostMessageW(
+                                        Some(self.hwnd),
+                                        WM_SYSCOMMAND,
+                                        WPARAM(SC_MINIMIZE as usize),
+                                        LPARAM(0),
+                                    )
+                                };
+                            }
+                            WinCaptionButton::Maximize => {
+                                let cmd = if unsafe { IsZoomed(self.hwnd) }.as_bool() {
+                                    SC_RESTORE
+                                } else {
+                                    SC_MAXIMIZE
+                                };
+                                let _ = unsafe {
+                                    PostMessageW(
+                                        Some(self.hwnd),
+                                        WM_SYSCOMMAND,
+                                        WPARAM(cmd as usize),
+                                        LPARAM(0),
+                                    )
+                                };
+                            }
+                            WinCaptionButton::Close => {
+                                let _ = unsafe {
+                                    PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0))
+                                };
+                            }
+                        }
+                    }
+                    return Some(LRESULT(0));
+                }
+                if self.pressed_caption.take().is_some() {
+                    self.active_mut().set_win_caption_pressed(None, now);
+                }
+                None
+            }
+            WM_NCRBUTTONUP => {
+                if wparam.0 == HTCAPTION as usize {
+                    let (sx, sy) = Self::point_from_lparam(lparam);
+                    self.open_system_menu(sx, sy);
+                    return Some(LRESULT(0));
                 }
                 None
             }
@@ -1409,6 +1937,10 @@ impl WindowState {
                 let now = current_time();
                 if !focused {
                     self.cancel_plus_press(now);
+                    self.cancel_tab_drag(now, true);
+                    self.middle_close_tab = None;
+                    self.pressed_caption = None;
+                    self.active_mut().set_win_caption_pressed(None, now);
                     self.hovered_popup_item = false;
                     self.active_mut().close_win_popup(now);
                 }
@@ -1533,9 +2065,12 @@ impl WindowState {
                 Some(LRESULT(0))
             }
             WM_CAPTURECHANGED => {
+                let now = current_time();
                 self.selecting = false;
                 self.autoscroll_pos = None;
-                self.cancel_plus_press(current_time());
+                self.middle_close_tab = None;
+                self.cancel_tab_drag(now, false);
+                self.cancel_plus_press(now);
                 Some(LRESULT(0))
             }
             WM_SETCURSOR => {

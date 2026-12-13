@@ -259,6 +259,12 @@ impl Renderer {
             #[cfg(windows)]
             win_caption_hover: None,
             #[cfg(windows)]
+            win_caption_pressed: None,
+            #[cfg(windows)]
+            win_window_active: true,
+            #[cfg(windows)]
+            win_tab_drag: None,
+            #[cfg(windows)]
             win_maximized: false,
         };
         // The file is the source of truth, so it is read before the

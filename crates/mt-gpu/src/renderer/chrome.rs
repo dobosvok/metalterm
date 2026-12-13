@@ -1986,6 +1986,58 @@ impl Renderer {
         self.pacer.wake_once(now);
     }
 
+    /// Updates the pressed Windows 11 caption button (`Minimize`, `Maximize`, `Close`).
+    #[cfg(windows)]
+    pub fn set_win_caption_pressed(&mut self, pressed: Option<WinCaptionButton>, now: f64) {
+        if self.win_caption_pressed == pressed {
+            return;
+        }
+        self.win_caption_pressed = pressed;
+        self.chrome_dirty = true;
+        self.pacer.wake_once(now);
+    }
+
+    /// Updates whether the host Win32 window is active (dims titlebar controls when inactive).
+    #[cfg(windows)]
+    pub fn set_win_window_active(&mut self, active: bool, now: f64) {
+        if self.win_window_active == active {
+            return;
+        }
+        self.win_window_active = active;
+        self.chrome_dirty = true;
+        self.pacer.wake_once(now);
+    }
+
+    /// Updates active tab drag state `(tab_idx, dx_px)` for drag-to-reorder rendering.
+    #[cfg(windows)]
+    pub fn set_win_tab_drag(&mut self, drag: Option<(usize, f64)>, now: f64) {
+        if self.win_tab_drag == drag {
+            return;
+        }
+        self.win_tab_drag = drag;
+        self.chrome_dirty = true;
+        self.pacer.wake_once(now);
+    }
+
+    /// Returns the live tab index whose midpoint `center_x` lands in, for drag-to-reorder.
+    #[cfg(windows)]
+    #[must_use]
+    pub fn win_tab_drop_index(&self, center_x: f64) -> Option<usize> {
+        let geom = self.win_tab_strip_geometry(self.clock.now())?;
+        let mut live: Vec<(usize, f64)> = geom
+            .slots
+            .iter()
+            .filter_map(|s| s.tab_index.map(|idx| (idx, s.rect[0] + s.rect[2] * 0.5)))
+            .collect();
+        if live.len() <= 1 {
+            return None;
+        }
+        live.sort_by(|a, b| a.1.total_cmp(&b.1));
+        live.iter()
+            .min_by(|a, b| (a.1 - center_x).abs().total_cmp(&(b.1 - center_x).abs()))
+            .map(|(idx, _)| *idx)
+    }
+
     /// Updates whether the Windows window is maximized (switches Maximize/Restore icon and top padding).
     #[cfg(windows)]
     pub fn set_win_maximized(&mut self, maximized: bool, now: f64) {
@@ -2041,6 +2093,8 @@ impl Renderer {
             return;
         };
         let hover = self.win_caption_hover;
+        let pressed = self.win_caption_pressed;
+        let win_active = self.win_window_active;
         let maximized = self.win_maximized;
         let theme = self.theme;
         let m = self.dock_metrics().with_device_scale(scale);
@@ -2066,17 +2120,23 @@ impl Renderer {
             });
         };
 
-        // Minimize
-        let min_hov = hover == Some(WinCaptionButton::Minimize);
-        let min_bg = if min_hov {
-            Role::Fg.at(&theme, 0.08)
-        } else {
-            header_bg
+        let base_ink_alpha = if win_active { 0.80 } else { 0.42 };
+        let button_fill = |btn: WinCaptionButton| {
+            if pressed == Some(btn) {
+                Some(Role::Fg.at(&theme, 0.14))
+            } else if hover == Some(btn) {
+                Some(Role::Fg.at(&theme, 0.08))
+            } else {
+                None
+            }
         };
-        if min_hov {
-            draw_hover_bg(&mut kit, rects.minimize, min_bg);
+
+        // Minimize
+        if let Some(bg) = button_fill(WinCaptionButton::Minimize) {
+            draw_hover_bg(&mut kit, rects.minimize, bg);
         }
-        let icon_col = Role::Fg.at(&theme, 0.80);
+        let min_hov = hover == Some(WinCaptionButton::Minimize) || pressed == Some(WinCaptionButton::Minimize);
+        let min_ink = Role::Fg.at(&theme, if min_hov { 0.86 } else { base_ink_alpha });
         let glyph_w = (10.0 * scale).round().max(8.0);
         let min_x = rects.minimize[0] + (rects.minimize[2] - glyph_w) * 0.5;
         let min_y = rects.minimize[1] + (rects.minimize[3] - stroke_w) * 0.5;
@@ -2085,7 +2145,7 @@ impl Renderer {
             size: [glyph_w as f32, stroke_w as f32],
             radius: 0.0,
             stroke_w: 0.0,
-            fill: icon_col,
+            fill: min_ink,
             stroke_col: 0,
             birth_ms: 0,
             anim: 0,
@@ -2093,15 +2153,13 @@ impl Renderer {
         });
 
         // Maximize / Restore
-        let max_hov = hover == Some(WinCaptionButton::Maximize);
-        let max_bg = if max_hov {
-            Role::Fg.at(&theme, 0.08)
-        } else {
-            header_bg
-        };
-        if max_hov {
-            draw_hover_bg(&mut kit, rects.maximize, max_bg);
+        let max_hov = hover == Some(WinCaptionButton::Maximize) || pressed == Some(WinCaptionButton::Maximize);
+        let max_bg_opt = button_fill(WinCaptionButton::Maximize);
+        let max_bg = max_bg_opt.unwrap_or(header_bg);
+        if let Some(bg) = max_bg_opt {
+            draw_hover_bg(&mut kit, rects.maximize, bg);
         }
+        let max_ink = Role::Fg.at(&theme, if max_hov { 0.86 } else { base_ink_alpha });
         if maximized {
             let box_s = (8.0 * scale).round().max(6.0);
             let off = (2.0 * scale).round().max(2.0);
@@ -2113,7 +2171,7 @@ impl Renderer {
                 radius: (1.0 * scale) as f32,
                 stroke_w: stroke_w as f32,
                 fill: 0,
-                stroke_col: Role::Fg.at(&theme, 0.65),
+                stroke_col: Role::Fg.at(&theme, if max_hov { 0.65 } else { base_ink_alpha * 0.8 }),
                 birth_ms: 0,
                 anim: 0,
                 square_corners: 0,
@@ -2124,7 +2182,7 @@ impl Renderer {
                 radius: (1.0 * scale) as f32,
                 stroke_w: stroke_w as f32,
                 fill: crate::elements::kit::with_alpha(max_bg, 1.0),
-                stroke_col: icon_col,
+                stroke_col: max_ink,
                 birth_ms: 0,
                 anim: 0,
                 square_corners: 0,
@@ -2139,7 +2197,7 @@ impl Renderer {
                 radius: (1.0 * scale) as f32,
                 stroke_w: stroke_w as f32,
                 fill: 0,
-                stroke_col: icon_col,
+                stroke_col: max_ink,
                 birth_ms: 0,
                 anim: 0,
                 square_corners: 0,
@@ -2147,15 +2205,22 @@ impl Renderer {
         }
 
         // Close
+        let close_pressed = pressed == Some(WinCaptionButton::Close);
         let close_hov = hover == Some(WinCaptionButton::Close);
-        if close_hov {
+        if close_pressed {
+            draw_hover_bg(&mut kit, rects.close, 0xB226_19FF);
+        } else if close_hov {
             draw_hover_bg(&mut kit, rects.close, 0xC42B_1CFF);
         }
         let (x_base, x_h) = kit.text_metrics(13.5, crate::elements::kit::WEIGHT_REGULAR);
         let xw = kit.text_width("\u{00D7}", 13.5, crate::elements::kit::WEIGHT_REGULAR);
         let cx = rects.close[0] + (rects.close[2] - xw) * 0.5;
         let cy = rects.close[1] + (rects.close[3] - x_h) * 0.5 + x_base;
-        let close_ink = if close_hov { 0xFFFF_FFFF } else { icon_col };
+        let close_ink = if close_hov || close_pressed {
+            0xFFFF_FFFF
+        } else {
+            Role::Fg.at(&theme, base_ink_alpha)
+        };
         kit.text(
             "\u{00D7}",
             [cx, cy],
@@ -2193,11 +2258,11 @@ impl Renderer {
         }
 
         let top_pad = if self.win_maximized {
-            3.0 * scale
+            (3.0 * scale).round()
         } else {
-            6.0 * scale
+            (6.0 * scale).round()
         };
-        let tab_h = (header_h - top_pad).max(20.0 * scale);
+        let tab_h = (header_h - top_pad).max((20.0 * scale).round());
         let plus_s = (26.0 * s).min(tab_h - 4.0 * scale).max(18.0 * scale);
         let plus_y = top_pad + (tab_h - plus_s) * 0.5;
         let tail_gap = 6.0 * s;
@@ -2317,18 +2382,48 @@ impl Renderer {
         let switch_dur = self.win_tab_duration(Self::WIN_TAB_SWITCH_SECONDS);
         let plus_press_start = self.win_tab_motion.plus_press_start;
         let theme = self.theme;
-        let seam_h = (1.5 * scale).max(2.0);
+        let win_active = self.win_window_active;
+        let inactive_dim = if win_active { 1.0 } else { 0.68 };
+        let drag_state = self.win_tab_drag;
+        let header_h = self.layout.chrome_top.round().max(self.header_control_height());
+        let rule_h = (0.5 * scale).max(1.0).ceil();
+        let seam_h = rule_h + 2.0;
         let mut kit = Kit::new(atlas, &mut self.ui_faces, &mut self.top, &self.theme, m);
         let (lbl_base, lbl_h) = kit.text_metrics(10.5, crate::elements::kit::WEIGHT_REGULAR);
         let (btn_base, btn_h) = kit.text_metrics(13.0, crate::elements::kit::WEIGHT_REGULAR);
         let (close_base, close_h) = kit.text_metrics(10.5, crate::elements::kit::WEIGHT_REGULAR);
 
+        let min_strip_x = geom.slots.first().map_or(0.0, |s| s.rect[0]);
+        let max_strip_x = geom
+            .slots
+            .iter()
+            .map(|s| s.rect[0] + s.rect[2])
+            .fold(min_strip_x, f64::max);
+
+        // Draw non-dragged tabs first so an actively dragged tab floats cleanly above neighbors.
+        let mut order: Vec<usize> = (0..geom.slots.len()).collect();
+        if let Some((drag_idx, _)) = drag_state {
+            order.sort_by_key(|&pos| geom.slots[pos].tab_index == Some(drag_idx));
+        }
+
         let mut active_target_rect: Option<[f64; 4]> = None;
 
-        for (slot_pos, slot) in geom.slots.iter().enumerate() {
-            let alpha = slot.alpha.clamp(0.0, 1.0) as f32;
+        for slot_pos in order {
+            let slot = &geom.slots[slot_pos];
+            let alpha = (slot.alpha.clamp(0.0, 1.0) * f64::from(inactive_dim)) as f32;
+            let raw_alpha = slot.alpha.clamp(0.0, 1.0) as f32;
+            let dx = if let (Some(idx), Some((drag_idx, raw_dx))) = (slot.tab_index, drag_state)
+                && idx == drag_idx
+            {
+                let max_x = (max_strip_x - slot.rect[2]).max(min_strip_x);
+                let shifted_x = (slot.rect[0] + raw_dx).clamp(min_strip_x, max_x);
+                shifted_x - slot.rect[0]
+            } else {
+                0.0
+            };
+            let shifted_close_rect = slot.close_rect.map(|cr| [cr[0] + dx, cr[1], cr[2], cr[3]]);
             let rect = crate::elements::kit::Rect {
-                x: slot.rect[0],
+                x: slot.rect[0] + dx,
                 y: slot.rect[1],
                 w: slot.rect[2],
                 h: slot.rect[3],
@@ -2338,13 +2433,17 @@ impl Renderer {
                 && let Some(ghost) = closing.get(ci)
             {
                 if ghost.was_active {
+                    let sx = rect.x.round();
+                    let sy = rect.y.round();
+                    let sw = rect.w.round().max(2.0);
+                    let sh = (header_h - sy).max(4.0);
                     kit.push_shape(crate::shape::ShapeInstance {
-                        origin: [rect.x as f32, rect.y as f32],
-                        size: [rect.w as f32, rect.h as f32],
+                        origin: [sx as f32, sy as f32],
+                        size: [sw as f32, (sh + seam_h) as f32],
                         radius: tab_radius as f32,
                         stroke_w: m.hairline as f32,
-                        fill: crate::elements::kit::with_alpha(theme.bg, alpha),
-                        stroke_col: crate::elements::kit::with_alpha(theme.line2(), alpha),
+                        fill: crate::elements::kit::with_alpha(theme.bg, raw_alpha),
+                        stroke_col: crate::elements::kit::with_alpha(theme.line2(), raw_alpha),
                         birth_ms: 0,
                         anim: 0,
                         square_corners: bottom_square,
@@ -2358,7 +2457,7 @@ impl Renderer {
                             h: (rect.h - 4.0 * scale).max(1.0),
                         },
                         hover_radius,
-                        Role::Fg.at(&theme, 0.05 * alpha),
+                        Role::Fg.at(&theme, 0.05 * raw_alpha),
                         0,
                         0.0,
                     );
@@ -2392,40 +2491,47 @@ impl Renderer {
             let Some(item) = items.get(idx) else {
                 continue;
             };
+            let shifted_slot_rect = [rect.x, rect.y, rect.w, rect.h];
             if item.active {
-                active_target_rect = Some(slot.rect);
+                active_target_rect = Some(shifted_slot_rect);
             }
 
-            let tab_hov = matches!(hover, Some(WinTabHit::Tab(h) | WinTabHit::Close(h)) if h == idx);
+            let is_dragged = drag_state.is_some_and(|(di, _)| di == idx);
+            let tab_hov = is_dragged
+                || matches!(hover, Some(WinTabHit::Tab(h) | WinTabHit::Close(h)) if h == idx);
             let close_hov = hover == Some(WinTabHit::Close(idx));
 
             if item.active {
                 let active_fill = if theme.material.is_some() {
-                    crate::elements::kit::with_alpha(theme.bg, 0.90 * alpha)
+                    crate::elements::kit::with_alpha(theme.bg, 0.90 * raw_alpha)
                 } else {
-                    crate::elements::kit::with_alpha(theme.bg, alpha)
+                    crate::elements::kit::with_alpha(theme.bg, raw_alpha)
                 };
-                // Attached Windows Terminal tab: rounded top corners, square bottom merging past the header hairline.
+                // Snap active tab box to device pixels and extend past the header rule to eliminate 150% DPI 1 px seams.
+                let ax = rect.x.round();
+                let ay = rect.y.round();
+                let aw = rect.w.round().max(2.0);
+                let ah = (header_h - ay).max(4.0);
                 kit.push_shape(crate::shape::ShapeInstance {
-                    origin: [rect.x as f32, rect.y as f32],
-                    size: [rect.w as f32, (rect.h + seam_h) as f32],
+                    origin: [ax as f32, ay as f32],
+                    size: [aw as f32, (ah + seam_h) as f32],
                     radius: tab_radius as f32,
                     stroke_w: m.hairline as f32,
                     fill: active_fill,
-                    stroke_col: crate::elements::kit::with_alpha(theme.line2(), alpha),
+                    stroke_col: crate::elements::kit::with_alpha(theme.line2(), raw_alpha),
                     birth_ms: 0,
                     anim: 0,
                     square_corners: bottom_square,
                 });
-                // Mask the bottom stroke & header rule so active tab blends continuously into the canvas.
-                if rect.w > 2.0 * m.hairline + 2.0 {
+                // Mask bottom border & header hairline continuously across 100%/125%/150%/175% DPI scales.
+                if aw > 2.0 * m.hairline + 2.0 {
                     kit.push_shape(crate::shape::ShapeInstance {
                         origin: [
-                            (rect.x + m.hairline) as f32,
-                            (rect.bottom() - m.hairline) as f32,
+                            (ax + m.hairline) as f32,
+                            (header_h - m.hairline) as f32,
                         ],
                         size: [
-                            (rect.w - 2.0 * m.hairline) as f32,
+                            (aw - 2.0 * m.hairline) as f32,
                             (seam_h + m.hairline * 2.0) as f32,
                         ],
                         radius: 0.0,
@@ -2447,7 +2553,7 @@ impl Renderer {
                             h: (rect.h - 4.0 * scale).max(1.0),
                         },
                         hover_radius,
-                        Role::Fg.at(&theme, 0.075 * alpha),
+                        Role::Fg.at(&theme, 0.075 * raw_alpha),
                         0,
                         0.0,
                     );
@@ -2459,9 +2565,10 @@ impl Renderer {
                     .and_then(|next| next.tab_index)
                     .is_some_and(|ni| {
                         items.get(ni).is_some_and(|it| it.active)
+                            || drag_state.is_some_and(|(di, _)| di == ni)
                             || matches!(hover, Some(WinTabHit::Tab(h) | WinTabHit::Close(h)) if h == ni)
                     });
-                if !tab_hov && slot_pos + 1 < geom.slots.len() && !next_is_active_or_hov {
+                if !tab_hov && !is_dragged && slot_pos + 1 < geom.slots.len() && !next_is_active_or_hov {
                     let div_h = (16.0 * s).min(rect.h - 8.0 * scale).max(6.0);
                     kit.push_shape(crate::shape::ShapeInstance {
                         origin: [
@@ -2471,7 +2578,7 @@ impl Renderer {
                         size: [(1.0 * scale).max(1.0) as f32, div_h as f32],
                         radius: 0.0,
                         stroke_w: 0.0,
-                        fill: crate::elements::kit::with_alpha(theme.line(), alpha),
+                        fill: crate::elements::kit::with_alpha(theme.line(), raw_alpha),
                         stroke_col: 0,
                         birth_ms: 0,
                         anim: 0,
@@ -2508,8 +2615,8 @@ impl Renderer {
                 text_x += dot_s + 7.0 * s;
             }
 
-            let show_close = (item.active || tab_hov || items.len() > 1) && slot.close_rect.is_some();
-            let right_bound = if let Some(cr) = slot.close_rect.filter(|_| show_close) {
+            let show_close = (item.active || tab_hov || items.len() > 1) && shifted_close_rect.is_some();
+            let right_bound = if let Some(cr) = shifted_close_rect.filter(|_| show_close) {
                 cr[0] - 4.0 * s
             } else {
                 rect.right() - 10.0 * s
@@ -2537,7 +2644,7 @@ impl Renderer {
             }
 
             if show_close
-                && let Some(cr) = slot.close_rect
+                && let Some(cr) = shifted_close_rect
             {
                 let c_rect = crate::elements::kit::Rect {
                     x: cr[0],
@@ -2549,7 +2656,7 @@ impl Renderer {
                     kit.panel(
                         c_rect,
                         4.0 * s,
-                        Role::Fg.at(&theme, 0.12 * alpha),
+                        Role::Fg.at(&theme, 0.12 * raw_alpha),
                         0,
                         0.0,
                     );
@@ -2574,9 +2681,10 @@ impl Renderer {
             }
         }
 
-        // Gliding active tab top accent cap (subtle Windows 11 active highlight).
+        // Gliding active tab top accent cap (tracks active/dragged tab cleanly, dims when unfocused).
         if let Some([tx, ty, tw, _]) = active_target_rect {
-            let (ix, iw) = if let Some((fx, fw, start)) = indicator_from
+            let (ix, iw) = if drag_state.is_none()
+                && let Some((fx, fw, start)) = indicator_from
                 && switch_dur > 0.0
             {
                 let t = ((now - start) / switch_dur).clamp(0.0, 1.0);
@@ -2591,12 +2699,12 @@ impl Renderer {
                 kit.panel(
                     crate::elements::kit::Rect {
                         x: ix + (iw - bar_w) * 0.5,
-                        y: ty + m.hairline,
+                        y: ty.round() + m.hairline,
                         w: bar_w,
                         h: bar_h,
                     },
                     bar_h * 0.5,
-                    Role::Accent.at(&theme, 0.85),
+                    Role::Accent.at(&theme, if win_active { 0.85 } else { 0.40 }),
                     0,
                     0.0,
                 );
@@ -2652,9 +2760,9 @@ impl Renderer {
         let ink = if plus_press_start.is_some() {
             Role::Accent.at(&theme, 0.98)
         } else if is_hov {
-            Role::Fg.at(&theme, 0.96)
+            Role::Fg.at(&theme, 0.96 * inactive_dim)
         } else {
-            Role::Fg.at(&theme, 0.78)
+            Role::Fg.at(&theme, 0.78 * inactive_dim)
         };
         kit.text("+", [tx, ty], 13.0, crate::elements::kit::WEIGHT_REGULAR, ink);
     }
