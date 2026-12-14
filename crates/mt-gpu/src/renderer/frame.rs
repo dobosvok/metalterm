@@ -317,27 +317,22 @@ impl Renderer {
         });
     }
 
-    /// Encodes and presents one already-prepared frame via Direct3D 11 on Windows.
     #[cfg(windows)]
-    pub fn encode_frame(
-        &mut self,
-        now: f64,
-        cpu_start: std::time::Instant,
-        drawable: &crate::gpu::D3d11Drawable,
-        present: Present,
-    ) {
-        use windows::Win32::Graphics::Direct3D11::D3D11_VIEWPORT;
-        use windows::Win32::Graphics::Dxgi::DXGI_PRESENT;
+    fn offset_scissor(r: ScissorRect, ox: i32, oy: i32, max_w: i32, max_h: i32) -> ScissorRect {
+        let left = (r.left + ox).clamp(0, max_w);
+        let right = (r.right + ox).clamp(left, max_w);
+        let top = (r.top + oy).clamp(0, max_h);
+        let bottom = (r.bottom + oy).clamp(top, max_h);
+        ScissorRect {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
 
-        let slot = self.frame_index % FRAMES_IN_FLIGHT;
-        debug_assert!(
-            self.in_flight[slot].is_none(),
-            "encode_frame without prepare_frame: slot {slot} is still in flight"
-        );
-        self.wait_for_slot(slot);
-
-        let gpu_ms = self.timers[slot].last_ms();
-
+    #[cfg(windows)]
+    fn upload_atlas_slot(&mut self, slot: usize) {
         let uploads = self.atlas_mut().take_uploads();
         let colour_uploads = self.atlas_mut().take_colour_uploads();
         let needs_clear = self.atlas_handle.take_clear();
@@ -360,6 +355,76 @@ impl Renderer {
             self.text
                 .upload_colour_for_slot(&self.ctx.gpu, slot, &colour_uploads);
         }
+    }
+
+    /// Clears the DXGI backbuffer using this renderer's theme background clear colour.
+    #[cfg(windows)]
+    pub fn clear_drawable(&self, drawable: &crate::gpu::D3d11Drawable) {
+        let [r, g, b, a] = self.clear_color_rgba();
+        let ctx = &self.ctx.gpu.context;
+        unsafe {
+            ctx.OMSetRenderTargets(Some(&[Some(drawable.rtv.clone())]), None);
+            ctx.ClearRenderTargetView(
+                &drawable.rtv,
+                &[r as f32, g as f32, b as f32, a as f32],
+            );
+            ctx.OMSetRenderTargets(None, None);
+        }
+    }
+
+    /// Encodes and presents one already-prepared frame via Direct3D 11 on Windows.
+    #[cfg(windows)]
+    pub fn encode_frame(
+        &mut self,
+        now: f64,
+        cpu_start: std::time::Instant,
+        drawable: &crate::gpu::D3d11Drawable,
+        present: Present,
+    ) {
+        self.encode_region(
+            now,
+            cpu_start,
+            drawable,
+            [0.0, 0.0, f64::from(drawable.width), f64::from(drawable.height)],
+            true,
+            present,
+        );
+    }
+
+    /// Encodes one terminal pane into its sub-viewport rectangle inside a shared DXGI
+    /// backbuffer without clearing or presenting.
+    #[cfg(windows)]
+    pub fn encode_pane(
+        &mut self,
+        now: f64,
+        cpu_start: std::time::Instant,
+        drawable: &crate::gpu::D3d11Drawable,
+        rect: [f64; 4],
+    ) {
+        self.encode_region(now, cpu_start, drawable, rect, false, Present::Deferred);
+    }
+
+    /// Encodes the Windows chrome overlay (header band, tabs, caption buttons, split
+    /// dividers, and modals) into a shared DXGI backbuffer and optionally presents it.
+    #[cfg(windows)]
+    pub fn encode_win_chrome(
+        &mut self,
+        _now: f64,
+        cpu_start: std::time::Instant,
+        drawable: &crate::gpu::D3d11Drawable,
+        present: Present,
+    ) {
+        use windows::Win32::Graphics::Direct3D11::D3D11_VIEWPORT;
+        use windows::Win32::Graphics::Dxgi::DXGI_PRESENT;
+
+        let slot = self.frame_index % FRAMES_IN_FLIGHT;
+        debug_assert!(
+            self.in_flight[slot].is_none(),
+            "encode_win_chrome without prepare_frame: slot {slot} is still in flight"
+        );
+        self.wait_for_slot(slot);
+        let gpu_ms = self.timers[slot].last_ms();
+        self.upload_atlas_slot(slot);
 
         let viewport = D3D11_VIEWPORT {
             TopLeftX: 0.0,
@@ -375,11 +440,171 @@ impl Renderer {
             unsafe {
                 ctx.OMSetRenderTargets(Some(&[Some(drawable.rtv.clone())]), None);
                 ctx.RSSetViewports(Some(&[viewport]));
-                ctx.RSSetScissorRects(Some(&[full_scissor(&self.layout)]));
                 ctx.RSSetState(&self.ctx.gpu.rasterizer);
                 ctx.OMSetDepthStencilState(&self.ctx.gpu.depth_stencil, 0);
             }
+            self.timers[slot].begin(ctx);
+        }
+
+        let mut draw_calls = 0u32;
+        if let Some(material) = self.theme.material {
+            let header_h = (self.win_header_height().round() as i32)
+                .clamp(0, drawable.height as i32);
+            if header_h > 0 {
+                let header_scissor = ScissorRect {
+                    left: 0,
+                    top: 0,
+                    right: drawable.width as i32,
+                    bottom: header_h,
+                };
+                unsafe { self.ctx.gpu.context.RSSetScissorRects(Some(&[header_scissor])) };
+                let su = self.substrate.uniforms(
+                    material,
+                    [
+                        (self.layout.viewport[0] / self.layout.scale) as f32,
+                        (self.layout.viewport[1] / self.layout.scale) as f32,
+                    ],
+                    self.layout.scale as f32,
+                    &self.theme,
+                    self.chrome_bands(),
+                    (self.window_opacity as f32, self.chrome_alpha()),
+                );
+                draw_calls += crate::substrate::Substrate::encode(
+                    &self.ctx.gpu,
+                    &self.ctx.pipelines.substrate,
+                    &self.ctx.tiles,
+                    &su,
+                );
+            }
+        }
+
+        let ctx = &self.ctx.gpu.context;
+        let full = ScissorRect {
+            left: 0,
+            top: 0,
+            right: drawable.width as i32,
+            bottom: drawable.height as i32,
+        };
+        unsafe { ctx.RSSetScissorRects(Some(&[full])) };
+        if !self.top.is_empty() {
+            let shape_uniforms = ShapeUniforms::new(uniforms.viewport, uniforms.time_ms);
+            let blue_noise = self.ctx.tiles.blue_noise();
+            draw_calls += self.text.encode_top_shapes_with_alpha_prefix(
+                ctx,
+                slot,
+                &shape_uniforms,
+                blue_noise,
+                &self.ctx.pipelines.shape_keep_alpha,
+                self.translucent_classic_bar_shapes(),
+            );
+            let ui = UiTextUniforms::new(
+                self.layout.viewport,
+                uniforms.gamma_boost,
+                self.clock.time_ms(),
+            );
+            draw_calls += self
+                .text
+                .encode_top_ui_text(ctx, slot, self.top.glyphs.len(), &ui);
+        }
+
+        self.timers[slot].end(ctx);
+        unsafe { ctx.OMSetRenderTargets(None, None) };
+
+        if present == Present::OnCommandBuffer
+            && let Some(swap_chain) = &drawable.swap_chain
+        {
+            let _ = unsafe { swap_chain.Present(drawable.sync_interval, DXGI_PRESENT(0)) };
+        }
+
+        self.in_flight[slot] = Some(());
+        self.frame_index += 1;
+        let (atlas_occupancy, atlas_evictions) = {
+            let atlas = self.atlas();
+            (atlas.occupancy(), atlas.pack_failures())
+        };
+        self.hud.push(FrameStats {
+            cpu_ms: cpu_start.elapsed().as_secs_f64() * 1000.0,
+            gpu_ms,
+            instances: 0,
+            draw_calls,
+            bytes_uploaded: self.text.bytes_uploaded(),
+            dirty_rows: 0,
+            particles: 0,
+            queue_high_water: 0,
+            parse_ms: 0.0,
+            atlas_occupancy,
+            atlas_evictions,
+            dropped_drawables: self.dropped_drawables,
+        });
+    }
+
+    #[cfg(windows)]
+    fn encode_region(
+        &mut self,
+        now: f64,
+        cpu_start: std::time::Instant,
+        drawable: &crate::gpu::D3d11Drawable,
+        rect: [f64; 4],
+        clear: bool,
+        present: Present,
+    ) {
+        use windows::Win32::Graphics::Direct3D11::D3D11_VIEWPORT;
+        use windows::Win32::Graphics::Dxgi::DXGI_PRESENT;
+
+        let slot = self.frame_index % FRAMES_IN_FLIGHT;
+        debug_assert!(
+            self.in_flight[slot].is_none(),
+            "encode_frame without prepare_frame: slot {slot} is still in flight"
+        );
+        self.wait_for_slot(slot);
+
+        let gpu_ms = self.timers[slot].last_ms();
+        self.upload_atlas_slot(slot);
+
+        if rect[2] < 1.0 || rect[3] < 1.0 {
+            if present == Present::OnCommandBuffer
+                && let Some(swap_chain) = &drawable.swap_chain
             {
+                let _ = unsafe { swap_chain.Present(drawable.sync_interval, DXGI_PRESENT(0)) };
+            }
+            self.in_flight[slot] = Some(());
+            self.frame_index += 1;
+            return;
+        }
+
+        let ox = rect[0].round() as i32;
+        let oy = rect[1].round() as i32;
+        let max_w = drawable.width as i32;
+        let max_h = drawable.height as i32;
+        let region_full = Self::offset_scissor(full_scissor(&self.layout), ox, oy, max_w, max_h);
+        let region_feed = Self::offset_scissor(feed_scissor(&self.layout), ox, oy, max_w, max_h);
+        let region_caret = Self::offset_scissor(
+            caret_scissor(&self.layout, self.dock_surface_visible()),
+            ox,
+            oy,
+            max_w,
+            max_h,
+        );
+
+        let viewport = D3D11_VIEWPORT {
+            TopLeftX: ox as f32,
+            TopLeftY: oy as f32,
+            Width: rect[2].round().max(1.0) as f32,
+            Height: rect[3].round().max(1.0) as f32,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        };
+        let uniforms = self.uniforms();
+        {
+            let ctx = &self.ctx.gpu.context;
+            unsafe {
+                ctx.OMSetRenderTargets(Some(&[Some(drawable.rtv.clone())]), None);
+                ctx.RSSetViewports(Some(&[viewport]));
+                ctx.RSSetScissorRects(Some(&[region_full]));
+                ctx.RSSetState(&self.ctx.gpu.rasterizer);
+                ctx.OMSetDepthStencilState(&self.ctx.gpu.depth_stencil, 0);
+            }
+            if clear {
                 let [r, g, b, a] = self.clear_color_rgba();
                 unsafe {
                     ctx.ClearRenderTargetView(
@@ -393,7 +618,7 @@ impl Renderer {
 
         let mut substrate_draws = 0u32;
         if let Some(material) = self.theme.material {
-            let su = self.substrate.uniforms(
+            let mut su = self.substrate.uniforms(
                 material,
                 [
                     (self.layout.viewport[0] / self.layout.scale) as f32,
@@ -404,6 +629,8 @@ impl Renderer {
                 self.chrome_bands(),
                 (self.window_opacity as f32, self.chrome_alpha()),
             );
+            let inv_s = 1.0 / (self.layout.scale.max(1.0) as f32);
+            su._pad = [ox as f32 * inv_s, oy as f32 * inv_s];
             substrate_draws = crate::substrate::Substrate::encode(
                 &self.ctx.gpu,
                 &self.ctx.pipelines.substrate,
@@ -413,7 +640,7 @@ impl Renderer {
         }
 
         let ctx = &self.ctx.gpu.context;
-        unsafe { ctx.RSSetScissorRects(Some(&[feed_scissor(&self.layout)])) };
+        unsafe { ctx.RSSetScissorRects(Some(&[region_feed])) };
         let cells = self.cells.len();
         let mut draw_calls =
             substrate_draws + self.text.encode_below_text(ctx, slot, cells, &uniforms);
@@ -437,7 +664,7 @@ impl Renderer {
                 .encode_ui_text(ctx, slot, self.elements.glyphs.len(), &ui);
         }
 
-        unsafe { ctx.RSSetScissorRects(Some(&[full_scissor(&self.layout)])) };
+        unsafe { ctx.RSSetScissorRects(Some(&[region_full])) };
 
         if self.decay_live(now) {
             let du = DecayUniforms::new(
@@ -454,14 +681,13 @@ impl Renderer {
         }
 
         if let Some(quad) = self.cursor_quad() {
-            let scissor = caret_scissor(&self.layout, self.dock_surface_visible());
-            unsafe { ctx.RSSetScissorRects(Some(&[scissor])) };
+            unsafe { ctx.RSSetScissorRects(Some(&[region_caret])) };
             let mut ghosts = [CursorQuad::default(); CURSOR_GHOST_MAX];
             for ghost in self.cursor_ghosts(quad, &mut ghosts) {
                 draw_calls += self.text.encode_cursor(ctx, *ghost, uniforms.viewport);
             }
             draw_calls += self.text.encode_cursor(ctx, quad, uniforms.viewport);
-            unsafe { ctx.RSSetScissorRects(Some(&[full_scissor(&self.layout)])) };
+            unsafe { ctx.RSSetScissorRects(Some(&[region_full])) };
         }
 
         if !self.top.is_empty() {

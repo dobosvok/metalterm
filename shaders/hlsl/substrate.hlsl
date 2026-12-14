@@ -38,8 +38,8 @@ cbuffer SubstrateUniforms : register(b0) {
 
     float  windowAlpha;
     float  barsAlpha;
-    float  _pad0;
-    float  _pad1;
+    float  originPtX;       // pane viewport TopLeftX in points (0 for full-window)
+    float  originPtY;       // pane viewport TopLeftY in points (0 for full-window)
 };
 
 // ---- tiles ----------------------------------------------------------------
@@ -767,7 +767,7 @@ float4 substrate_vertex(uint vid : SV_VertexID) : SV_Position {
 }
 
 float4 substrate_fragment(float4 position : SV_Position) : SV_Target {
-    float2 p = position.xy / max(scale, 1.0f);
+    float2 p = position.xy / max(scale, 1.0f) - float2(originPtX, originPtY);
     float2 fw = fwidth(p);
 
     float3 c;

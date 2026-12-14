@@ -272,6 +272,10 @@ impl Renderer {
             win_tab_drag: None,
             #[cfg(windows)]
             win_maximized: false,
+            #[cfg(windows)]
+            win_chrome_only: false,
+            #[cfg(windows)]
+            win_split_dividers: Vec::new(),
         };
         // The file is the source of truth, so it is read before the
         // first frame rather than layered on top of one.

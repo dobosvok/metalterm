@@ -1186,6 +1186,13 @@ impl Renderer {
         self.prepare_frame_unpaced(now, frame_dt)
     }
 
+    /// Prepares a frame unconditionally when the host compositor is rebuilding the entire
+    /// swap-chain backbuffer (e.g., Windows split panes under `DXGI_SWAP_EFFECT_FLIP_DISCARD`).
+    #[cfg(windows)]
+    pub fn prepare_frame_forced(&mut self, now: f64, frame_dt: f64) -> Option<std::time::Instant> {
+        self.prepare_frame_unpaced(now, frame_dt)
+    }
+
     /// The overlay's invariant, as two numbers: the highest glyph-table index its text
     /// refers to (+1), and how much of the table `slot` has been given.
     ///

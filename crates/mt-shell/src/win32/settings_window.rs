@@ -30,7 +30,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect,
-    GetWindowLongPtrW, GWLP_USERDATA, IDC_ARROW, IDC_HAND, KillTimer, LoadCursorW, PostMessageW,
+    GetWindowLongPtrW, GWLP_USERDATA, IDC_ARROW, IDC_HAND, KillTimer, LoadCursorW,
     RegisterClassExW, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SetCursor,
     SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, WHEEL_DELTA,
     WM_CAPTURECHANGED, WM_DESTROY, WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_ERASEBKGND,
@@ -76,7 +76,6 @@ struct ActiveSliderDrag {
 
 struct SettingsWindow {
     hwnd: HWND,
-    owner: HWND,
     ctx: Rc<GpuContext>,
     surface: SwapChainSurface,
     atlas_handle: AtlasHandle,
@@ -171,7 +170,7 @@ pub fn open_or_focus(owner: HWND, ctx: Rc<GpuContext>) {
         return;
     };
 
-    let Ok(mut win) = SettingsWindow::new(hwnd, owner, ctx) else {
+    let Ok(mut win) = SettingsWindow::new(hwnd, ctx) else {
         let _ = unsafe { DestroyWindow(hwnd) };
         return;
     };
@@ -228,7 +227,7 @@ pub fn close_if_open() {
 }
 
 impl SettingsWindow {
-    fn new(hwnd: HWND, owner: HWND, ctx: Rc<GpuContext>) -> Result<Self, String> {
+    fn new(hwnd: HWND, ctx: Rc<GpuContext>) -> Result<Self, String> {
         let mut rect = RECT::default();
         unsafe {
             let _ = GetClientRect(hwnd, &mut rect);
@@ -250,7 +249,6 @@ impl SettingsWindow {
 
         Ok(Self {
             hwnd,
-            owner,
             ctx,
             surface,
             atlas_handle,
@@ -304,14 +302,7 @@ impl SettingsWindow {
     }
 
     fn notify_owner(&self) {
-        let _ = unsafe {
-            PostMessageW(
-                Some(self.owner),
-                super::window::WM_APP_SETTINGS_CHANGED,
-                WPARAM(0),
-                LPARAM(0),
-            )
-        };
+        super::broadcast_settings_changed();
     }
 
     fn open_settings_toml(&self) {

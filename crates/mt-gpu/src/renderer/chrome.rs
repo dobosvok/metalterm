@@ -178,6 +178,22 @@ impl Renderer {
         let atlas = Rc::clone(&self.atlas_handle.atlas);
         let mut atlas = atlas.borrow_mut();
 
+        #[cfg(windows)]
+        if self.win_chrome_only {
+            self.draw_header_rule(&mut atlas);
+            self.chrome_bar_shape_count = self.top.shapes.len();
+            self.draw_settings_button(&mut atlas);
+            self.draw_win_tab_strip(&mut atlas);
+            self.draw_win_caption_buttons(&mut atlas);
+            self.draw_win_split_dividers(&mut atlas);
+            self.chrome_dirty = false;
+            self.draw_win_popup(&mut atlas, now);
+            self.draw_win_confirm(&mut atlas, now);
+            self.draw_win_switcher(&mut atlas, now);
+            self.draw_win_rename(&mut atlas, now);
+            return;
+        }
+
         // The status bar, header rule, and dock are chrome, not overlay content — they
         // draw on every rebuild regardless of whether a panel is open, so they sit
         // outside the `is_visible` check below that gates the overlay's own geometry.
@@ -1308,6 +1324,88 @@ impl Renderer {
             return 0.0;
         }
         (base * f64::from(self.motion.scale)).clamp(0.06, 0.50)
+    }
+
+    /// Marks this renderer as a Windows-only chrome overlay renderer (titlebar, tabs,
+    /// split dividers, and full-window modals) with no terminal pane content.
+    #[cfg(windows)]
+    pub fn set_win_chrome_only(&mut self, chrome_only: bool) {
+        self.win_chrome_only = chrome_only;
+        if chrome_only {
+            self.pane_focused = false;
+            self.focus_fade_start = None;
+            self.focus_fade_from = 0.0;
+        }
+        self.chrome_dirty = true;
+    }
+
+    /// Updates split-pane divider lines and hover/active highlights for the Windows
+    /// chrome pass.
+    #[cfg(windows)]
+    pub fn set_win_split_dividers(&mut self, dividers: Vec<WinSplitDivider>, now: f64) {
+        if self.win_split_dividers == dividers {
+            return;
+        }
+        self.win_split_dividers = dividers;
+        self.chrome_dirty = true;
+        self.pacer.wake_once(now);
+    }
+
+    #[cfg(windows)]
+    fn draw_win_split_dividers(&mut self, atlas: &mut mt_atlas::Atlas) {
+        if self.win_split_dividers.is_empty() {
+            return;
+        }
+        let scale = self.layout.scale;
+        let line = crate::elements::kit::rule(&self.theme, 1.0);
+        let divs = self.win_split_dividers.clone();
+        let theme = self.theme;
+        let m = self.dock_metrics().with_device_scale(scale);
+        let mut kit = Kit::new(atlas, &mut self.ui_faces, &mut self.top, &self.theme, m);
+        for div in divs {
+            if div.rect[2] <= 0.0 || div.rect[3] <= 0.0 {
+                continue;
+            }
+            kit.push_shape(crate::shape::ShapeInstance {
+                origin: [div.rect[0] as f32, div.rect[1] as f32],
+                size: [div.rect[2] as f32, div.rect[3] as f32],
+                radius: 0.0,
+                stroke_w: 0.0,
+                fill: line,
+                stroke_col: 0,
+                birth_ms: 0,
+                anim: 0,
+                square_corners: 0,
+            });
+            if div.hovered || div.active {
+                let thick = (3.0 * scale).round().max(2.0);
+                let fill = Role::Accent.at(&theme, if div.active { 0.85 } else { 0.45 });
+                let (origin, size) = if div.vertical {
+                    let cx = div.rect[0] + div.rect[2] * 0.5;
+                    (
+                        [(cx - thick * 0.5) as f32, div.rect[1] as f32],
+                        [thick as f32, div.rect[3] as f32],
+                    )
+                } else {
+                    let cy = div.rect[1] + div.rect[3] * 0.5;
+                    (
+                        [div.rect[0] as f32, (cy - thick * 0.5) as f32],
+                        [div.rect[2] as f32, thick as f32],
+                    )
+                };
+                kit.push_shape(crate::shape::ShapeInstance {
+                    origin,
+                    size,
+                    radius: (1.5 * scale) as f32,
+                    stroke_w: 0.0,
+                    fill,
+                    stroke_col: 0,
+                    birth_ms: 0,
+                    anim: 0,
+                    square_corners: 0,
+                });
+            }
+        }
     }
 
     /// Updates the Windows header tab strip items and visibility.

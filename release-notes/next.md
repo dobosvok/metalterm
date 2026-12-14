@@ -1,6 +1,6 @@
 ## What's new
 
-- Added native Windows support with a Windows Terminal-style tab bar, multi-shell and WSL distro picker, native Settings window, Input Field autosuggestions and completion, close confirmation for running processes, window placement restoration, Windows 11 Mica/Acrylic backdrop & opacity, taskbar progress & inactive flash, GPU tab switcher, and inline tab rename.
+- Added native Windows support with a Windows Terminal-style tab bar, multi-shell and WSL distro picker, split panes, multiple windows (`Ctrl+Shift+N`) with tear-off tab drag, native Settings window, Input Field autosuggestions and completion, close confirmation for running processes, window placement restoration, Windows 11 Mica/Acrylic backdrop & opacity, taskbar progress & inactive flash, GPU tab switcher, and inline tab rename.
 
 ## Changed
 

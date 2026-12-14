@@ -6,13 +6,13 @@ use mt_core::{Button, MouseEvent, MouseModifiers, settings::BellMode};
 use mt_gpu::{
     Cadence, GpuContext, OverlayKind, Present, Renderer, SecondaryClickAction, ShellAction,
     TabActivity, WinCaptionButton, WinConfirmResult, WinPopupItem, WinRenameResult,
-    WinSwitcherResult, WinTabHit, WinTabItem,
+    WinSplitDivider, WinSwitcherResult, WinTabHit, WinTabItem,
 };
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWINDOWATTRIBUTE, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect, MonitorFromWindow,
-    ScreenToClient, ValidateRect,
+    ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect,
+    MonitorFromWindow, ScreenToClient, ValidateRect,
 };
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::System::Diagnostics::Debug::MessageBeep;
@@ -35,9 +35,9 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DestroyWindow, EnableMenuItem, FLASHW_TIMERNOFG,
     FLASHW_TRAY, FLASHWINFO, FlashWindowEx, GWL_EXSTYLE, GWLP_USERDATA, GetClientRect, GetSystemMenu,
-    GetWindowLongPtrW, GetWindowLongW, GetWindowPlacement, HTCAPTION, HTCLIENT, HTCLOSE,
-    HTMAXBUTTON, HTMINBUTTON, HTTOP, HTTOPLEFT, HTTOPRIGHT, IDC_ARROW, IDC_HAND, IDC_IBEAM,
-    IsZoomed, KillTimer, LWA_ALPHA, LoadCursorW, MF_BYCOMMAND, MF_ENABLED, MF_GRAYED,
+    GetWindowLongPtrW, GetWindowLongW, GetWindowPlacement, GetWindowRect, HTCAPTION, HTCLIENT,
+    HTCLOSE, HTMAXBUTTON, HTMINBUTTON, HTTOP, HTTOPLEFT, HTTOPRIGHT, IDC_ARROW, IDC_HAND,
+    IDC_IBEAM, IDC_SIZENS, IDC_SIZEWE, IsZoomed, KillTimer, LWA_ALPHA, LoadCursorW, MF_BYCOMMAND, MF_ENABLED, MF_GRAYED,
     NCCALCSIZE_PARAMS, PostMessageW, PostQuitMessage, SC_MAXIMIZE, SC_MINIMIZE, SC_MOVE,
     SC_RESTORE, SC_SIZE, SM_CXPADDEDBORDER, SM_CYSIZEFRAME, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE,
     SW_SHOW, SW_SHOWMAXIMIZED, SWP_NOACTIVATE, SWP_NOZORDER, SetCursor, SetLayeredWindowAttributes,
@@ -57,6 +57,7 @@ use super::keys::{
     self, AppShortcut, current_modifiers, encode_win_key, is_text_deletion_vk, overlay_key_from_vk,
     overlay_mods,
 };
+use super::panes::{PaneId, SplitAxis, SplitDividerLayout, WinTab};
 use super::{clipboard, current_time, drain_main_callbacks, swapchain::SwapChainSurface};
 
 pub const WM_APP_DISPATCH: u32 = WM_APP + 1;
@@ -81,6 +82,10 @@ const CMD_FIND: u32 = 5;
 const CMD_PALETTE: u32 = 6;
 const CMD_SETTINGS: u32 = 7;
 const CMD_TOGGLE_DOCK: u32 = 8;
+const CMD_SPLIT_RIGHT: u32 = 9;
+const CMD_SPLIT_DOWN: u32 = 10;
+const CMD_TOGGLE_ZOOM: u32 = 11;
+const CMD_NEW_WINDOW: u32 = 12;
 const CMD_TAB_DUPLICATE: u32 = 20;
 const CMD_TAB_CLOSE: u32 = 21;
 const CMD_TAB_CLOSE_OTHERS: u32 = 22;
@@ -128,6 +133,7 @@ struct WinTabDragState {
 
 #[derive(Clone, Copy, Debug)]
 enum PendingWinClose {
+    Pane(usize, PaneId),
     Tab(usize),
     OtherTabs(usize),
     TabsToRight(usize),
@@ -352,7 +358,8 @@ pub struct WindowState {
     hwnd: HWND,
     ctx: Rc<GpuContext>,
     surface: SwapChainSurface,
-    tabs: Vec<Renderer>,
+    chrome: Renderer,
+    tabs: Vec<WinTab>,
     active: usize,
     scale: f64,
     width: u32,
@@ -369,6 +376,8 @@ pub struct WindowState {
     last_tab_click_time: f64,
     last_tab_click_pos: (i32, i32),
     last_tab_click_idx: Option<usize>,
+    last_divider_click_time: f64,
+    last_divider_click_path: Option<Vec<bool>>,
     hovered_link: bool,
     hovered_settings_button: bool,
     hovered_tab: Option<WinTabHit>,
@@ -378,14 +387,13 @@ pub struct WindowState {
     hovered_confirm_btn: bool,
     hovered_switcher_row: bool,
     hovered_rename_btn: bool,
+    dividers: Vec<SplitDividerLayout>,
+    hovered_divider: Option<usize>,
+    dragging_divider: Option<Vec<bool>>,
     tracking_mouse: bool,
     tracking_nc_mouse: bool,
     window_active: bool,
     taskbar: TaskbarProgress,
-    tab_labels: Vec<String>,
-    tab_ids: Vec<u64>,
-    tab_shells: Vec<Option<String>>,
-    tab_custom_titles: Vec<Option<String>>,
     next_tab_id: u64,
     plus_press_start: Option<f64>,
     plus_menu_opened: bool,
@@ -447,7 +455,12 @@ fn shell_display_label(shell: Option<&str>) -> String {
 }
 
 impl WindowState {
-    fn new(hwnd: HWND, ctx: Rc<GpuContext>) -> Result<Self, String> {
+    fn new(
+        hwnd: HWND,
+        ctx: Rc<GpuContext>,
+        initial_tab: Option<WinTab>,
+        shell: Option<&str>,
+    ) -> Result<Self, String> {
         let mut rect = RECT::default();
         unsafe {
             let _ = GetClientRect(hwnd, &mut rect);
@@ -458,19 +471,39 @@ impl WindowState {
         let scale = if dpi == 0 { 1.0 } else { f64::from(dpi) / 96.0 };
 
         let surface = SwapChainSurface::new(&ctx.gpu, hwnd, width, height)?;
-        let mut renderer =
-            Renderer::new(Rc::clone(&ctx), scale).map_err(|e| format!("renderer init: {e}"))?;
         let now = current_time();
-        renderer.resize(f64::from(width), f64::from(height), scale);
-        renderer.start_clock(now);
-        renderer.start_session();
-        renderer.pacer.wake_once(now);
+        let mut chrome =
+            Renderer::new(Rc::clone(&ctx), scale).map_err(|e| format!("chrome init: {e}"))?;
+        chrome.set_win_chrome_only(true);
+        chrome.resize(f64::from(width), f64::from(height), scale);
+        chrome.start_clock(now);
+        chrome.pacer.wake_once(now);
+
+        let first_tab = match initial_tab {
+            Some(mut tab) => {
+                tab.id = 1;
+                for pane in &mut tab.panes {
+                    pane.renderer.set_win_window_active(true, now);
+                }
+                tab
+            }
+            None => {
+                let mut renderer = Renderer::new(Rc::clone(&ctx), scale)
+                    .map_err(|e| format!("renderer init: {e}"))?;
+                renderer.resize_with_header(f64::from(width), f64::from(height), scale, false);
+                renderer.start_clock(now);
+                renderer.start_session_with_shell(shell);
+                renderer.pacer.wake_once(now);
+                WinTab::new(1, shell_display_label(shell), shell.map(str::to_owned), renderer)
+            }
+        };
 
         let mut state = Self {
             hwnd,
             ctx,
             surface,
-            tabs: vec![renderer],
+            chrome,
+            tabs: vec![first_tab],
             active: 0,
             scale,
             width,
@@ -487,6 +520,8 @@ impl WindowState {
             last_tab_click_time: 0.0,
             last_tab_click_pos: (0, 0),
             last_tab_click_idx: None,
+            last_divider_click_time: 0.0,
+            last_divider_click_path: None,
             hovered_link: false,
             hovered_settings_button: false,
             hovered_tab: None,
@@ -496,14 +531,13 @@ impl WindowState {
             hovered_confirm_btn: false,
             hovered_switcher_row: false,
             hovered_rename_btn: false,
+            dividers: Vec::new(),
+            hovered_divider: None,
+            dragging_divider: None,
             tracking_mouse: false,
             tracking_nc_mouse: false,
             window_active: true,
             taskbar: TaskbarProgress::new(),
-            tab_labels: vec![shell_display_label(None)],
-            tab_ids: vec![1],
-            tab_shells: vec![None],
-            tab_custom_titles: vec![None],
             next_tab_id: 2,
             plus_press_start: None,
             plus_menu_opened: false,
@@ -517,29 +551,105 @@ impl WindowState {
         };
         apply_window_appearance(
             state.hwnd,
-            state.active().window_opacity(),
-            state.active().transparent_bars(),
+            state.chrome.window_opacity(),
+            state.chrome.transparent_bars(),
         );
+        state.relayout_active_tab(now);
         state.sync_title();
         state.sync_tabs_chrome(now);
         Ok(state)
     }
 
     #[inline]
-    fn active(&self) -> &Renderer {
+    fn active_tab(&self) -> &WinTab {
         &self.tabs[self.active]
     }
 
     #[inline]
-    fn active_mut(&mut self) -> &mut Renderer {
+    fn active_tab_mut(&mut self) -> &mut WinTab {
         &mut self.tabs[self.active]
     }
 
-    pub fn cadence(&self, now: f64) -> Cadence {
-        self.active().pacer.cadence(now)
+    #[inline]
+    fn active(&self) -> &Renderer {
+        &self.tabs[self.active].focused_pane().renderer
     }
 
-    pub fn tick(&mut self) -> bool {
+    #[inline]
+    fn active_mut(&mut self) -> &mut Renderer {
+        &mut self.tabs[self.active].focused_pane_mut().renderer
+    }
+
+    fn body_rect(&self) -> [f64; 4] {
+        let header_h = self.chrome.win_header_height().round();
+        let w = f64::from(self.width).max(1.0);
+        let h = (f64::from(self.height) - header_h).max(1.0);
+        [0.0, header_h, w, h]
+    }
+
+    fn sync_dividers_chrome(&mut self, now: f64) {
+        let hovered = self.hovered_divider;
+        let dragging = self.dragging_divider.as_deref();
+        let items: Vec<WinSplitDivider> = self
+            .dividers
+            .iter()
+            .enumerate()
+            .map(|(i, div)| WinSplitDivider {
+                rect: div.rect,
+                vertical: div.axis == SplitAxis::Vertical,
+                hovered: hovered == Some(i),
+                active: dragging == Some(div.path.as_slice()),
+            })
+            .collect();
+        self.chrome.set_win_split_dividers(items, now);
+    }
+
+    fn relayout_active_tab(&mut self, now: f64) {
+        let body = self.body_rect();
+        let scale = self.scale;
+        let divs = self.tabs[self.active].layout(body, scale);
+        self.dividers = divs;
+        if let Some(idx) = self.hovered_divider
+            && idx >= self.dividers.len()
+        {
+            self.hovered_divider = None;
+        }
+        self.tabs[self.active].sync_focus_states(now);
+        self.sync_dividers_chrome(now);
+    }
+
+    fn create_pane_renderer(&self, shell: Option<&str>, now: f64) -> Option<Renderer> {
+        let mut renderer = Renderer::new(Rc::clone(&self.ctx), self.scale).ok()?;
+        let body = self.body_rect();
+        renderer.resize_with_header(body[2], body[3], self.scale, false);
+        renderer.set_win_maximized(unsafe { IsZoomed(self.hwnd) }.as_bool(), now);
+        renderer.set_win_window_active(self.window_active, now);
+        renderer.start_clock(now);
+        renderer.start_session_with_shell(shell);
+        renderer.pacer.wake_once(now);
+        Some(renderer)
+    }
+
+    pub fn cadence(&self, now: f64) -> Cadence {
+        let mut best = self.chrome.pacer.cadence(now);
+        if best == Cadence::Active {
+            return Cadence::Active;
+        }
+        for id in self.active_tab().visible_pane_ids() {
+            if let Some(pane) = self.active_tab().pane(id) {
+                let c = pane.renderer.pacer.cadence(now);
+                if c == Cadence::Active {
+                    return Cadence::Active;
+                }
+                if c == Cadence::Idle {
+                    best = Cadence::Idle;
+                }
+            }
+        }
+        best
+    }
+
+    pub fn tick(&mut self, vsync: bool) -> bool {
         let now = current_time();
         let dt = (now - self.last_frame).clamp(0.0, 0.1);
         self.last_frame = now;
@@ -554,107 +664,154 @@ impl WindowState {
             }
         }
 
-        self.active_mut().poll_session(now);
-        for (idx, tab) in self.tabs.iter_mut().enumerate() {
-            if idx != self.active {
-                tab.poll_session(now);
+        for tab in &mut self.tabs {
+            for pane in &mut tab.panes {
+                pane.renderer.poll_session(now);
             }
         }
         if let Some(link) = self.active_mut().take_link_cursor_update() {
             self.hovered_link = link;
         }
 
-        // Close any exited tabs whose policy closes on exit.
-        let mut idx = 0;
-        while idx < self.tabs.len() {
-            if self.tabs[idx].child_exited() && self.tabs[idx].close_on_exit() {
-                let closed_title = self.tab_title_at(idx);
-                let was_active = idx == self.active;
-                self.tabs[idx].close_session();
-                if self.tabs.len() == 1 {
-                    save_window_placement(self.hwnd);
-                    let _ = unsafe { DestroyWindow(self.hwnd) };
-                    return false;
+        // Close any exited panes/tabs whose policy closes on exit.
+        let mut need_relayout = false;
+        let mut tab_idx = 0;
+        while tab_idx < self.tabs.len() {
+            let exited_ids: Vec<PaneId> = self.tabs[tab_idx]
+                .panes
+                .iter()
+                .filter(|p| p.renderer.child_exited() && p.renderer.close_on_exit())
+                .map(|p| p.id)
+                .collect();
+            let mut tab_removed = false;
+            for pid in exited_ids {
+                if self.tabs[tab_idx].panes.len() > 1 {
+                    if let Some(pane) = self.tabs[tab_idx].pane_mut(pid) {
+                        pane.renderer.close_session();
+                    }
+                    let _ = self.tabs[tab_idx].remove_pane(pid);
+                    if tab_idx == self.active {
+                        need_relayout = true;
+                    }
+                } else {
+                    let closed_title = self.tab_title_at(tab_idx);
+                    let was_active = tab_idx == self.active;
+                    self.tabs[tab_idx].panes[0].renderer.close_session();
+                    if self.tabs.len() == 1 {
+                        save_window_placement(self.hwnd);
+                        let _ = unsafe { DestroyWindow(self.hwnd) };
+                        return false;
+                    }
+                    self.tabs.remove(tab_idx);
+                    if self.active >= self.tabs.len() {
+                        self.active = self.tabs.len() - 1;
+                    } else if tab_idx < self.active {
+                        self.active -= 1;
+                    }
+                    self.cancel_tab_drag(now, false);
+                    self.middle_close_tab = None;
+                    self.dragging_divider = None;
+                    self.chrome
+                        .animate_win_tab_close(tab_idx, closed_title, was_active, now);
+                    need_relayout = true;
+                    tab_removed = true;
+                    break;
                 }
-                self.tabs.remove(idx);
-                if idx < self.tab_labels.len() {
-                    self.tab_labels.remove(idx);
-                }
-                if idx < self.tab_ids.len() {
-                    self.tab_ids.remove(idx);
-                }
-                if idx < self.tab_shells.len() {
-                    self.tab_shells.remove(idx);
-                }
-                if idx < self.tab_custom_titles.len() {
-                    self.tab_custom_titles.remove(idx);
-                }
-                if self.active >= self.tabs.len() {
-                    self.active = self.tabs.len() - 1;
-                } else if idx < self.active {
-                    self.active -= 1;
-                }
-                self.cancel_tab_drag(now, false);
-                self.middle_close_tab = None;
-                self.active_mut()
-                    .animate_win_tab_close(idx, closed_title, was_active, now);
-            } else {
-                idx += 1;
             }
+            if !tab_removed {
+                tab_idx += 1;
+            }
+        }
+        if need_relayout {
+            self.relayout_active_tab(now);
         }
 
         if let Some(osc52) = self.active_mut().take_clipboard_request() {
             clipboard::write_text(self.hwnd, &osc52);
         }
         let window_active = self.window_active;
-        for (i, tab) in self.tabs.iter_mut().enumerate() {
-            if let Some(bell) = tab.take_bell() {
-                match bell {
-                    BellMode::Audible if i == self.active => {
-                        let _ = unsafe { MessageBeep(windows::Win32::UI::WindowsAndMessaging::MB_OK) };
+        let mut any_setting_change = false;
+        for (ti, tab) in self.tabs.iter_mut().enumerate() {
+            for pane in &mut tab.panes {
+                if let Some(bell) = pane.renderer.take_bell() {
+                    match bell {
+                        BellMode::Audible if ti == self.active && pane.id == tab.focused => {
+                            let _ = unsafe {
+                                MessageBeep(windows::Win32::UI::WindowsAndMessaging::MB_OK)
+                            };
+                        }
+                        BellMode::Attention => flash_taskbar_if_inactive(self.hwnd, window_active),
+                        _ => {}
                     }
-                    BellMode::Attention => flash_taskbar_if_inactive(self.hwnd, window_active),
-                    _ => {}
+                }
+                if pane.renderer.take_notification().is_some() {
+                    flash_taskbar_if_inactive(self.hwnd, window_active);
+                }
+                if pane.renderer.took_setting_change() {
+                    any_setting_change = true;
                 }
             }
-            if tab.take_notification().is_some() {
-                flash_taskbar_if_inactive(self.hwnd, window_active);
-            }
         }
-        if self.active_mut().took_setting_change() {
-            for i in 0..self.tabs.len() {
-                if i != self.active {
-                    self.tabs[i].adopt_all_settings();
+        if any_setting_change {
+            self.chrome.adopt_all_settings();
+            for tab in &mut self.tabs {
+                for pane in &mut tab.panes {
+                    pane.renderer.adopt_all_settings();
                 }
             }
             apply_window_appearance(
                 self.hwnd,
-                self.active().window_opacity(),
-                self.active().transparent_bars(),
+                self.chrome.window_opacity(),
+                self.chrome.transparent_bars(),
             );
+            self.relayout_active_tab(now);
         }
+
         self.sync_title();
         self.sync_tabs_chrome(now);
-        let activity = self.active().tab_activity().activity;
+        let activity = self.active_tab().tab_activity();
         self.taskbar.update(self.hwnd, activity);
 
         if self.width == 0 || self.height == 0 {
             return false;
         }
-        let Some(cpu_start) = self.active_mut().prepare_frame(now, dt) else {
+        let visible_ids = self.active_tab().visible_pane_ids();
+        let mut need_frame = self.chrome.pacer.should_render(now);
+        if !need_frame {
+            for &pid in &visible_ids {
+                if let Some(pane) = self.active_tab_mut().pane_mut(pid)
+                    && pane.renderer.pacer.should_render(now)
+                {
+                    need_frame = true;
+                    break;
+                }
+            }
+        }
+        if !need_frame {
+            return false;
+        }
+
+        let Some(drawable) = self.surface.drawable(vsync) else {
             return false;
         };
-        if let Some(drawable) = self.surface.drawable(true) {
-            self.active_mut()
-                .encode_frame(now, cpu_start, &drawable, Present::OnCommandBuffer);
-            return true;
+        self.chrome.clear_drawable(&drawable);
+        for &pid in &visible_ids {
+            if let Some(pane) = self.active_tab_mut().pane_mut(pid) {
+                let rect = pane.rect;
+                if let Some(cpu_start) = pane.renderer.prepare_frame_forced(now, dt) {
+                    pane.renderer.encode_pane(now, cpu_start, &drawable, rect);
+                }
+            }
         }
-        false
+        if let Some(cpu_start) = self.chrome.prepare_frame_forced(now, dt) {
+            self.chrome
+                .encode_win_chrome(now, cpu_start, &drawable, Present::OnCommandBuffer);
+        }
+        true
     }
 
     fn sync_title(&mut self) {
-        let r = self.active();
-        let base = r.title().or_else(|| r.tab_title()).unwrap_or("Metalterm");
+        let base = self.tab_title_at(self.active);
         let full = if self.tabs.len() > 1 {
             format!("[{}/{}] {base} — Metalterm", self.active + 1, self.tabs.len())
         } else if base == "Metalterm" {
@@ -670,27 +827,10 @@ impl WindowState {
     }
 
     fn tab_title_at(&self, i: usize) -> String {
-        if let Some(custom) = self
-            .tab_custom_titles
-            .get(i)
-            .and_then(|t| t.as_deref())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            return custom.to_owned();
-        }
-        let fallback = self
-            .tab_labels
-            .get(i)
-            .map(String::as_str)
-            .unwrap_or("Terminal");
         self.tabs
             .get(i)
-            .and_then(|tab| tab.title().or_else(|| tab.tab_title()))
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(fallback)
-            .to_owned()
+            .map(WinTab::display_title)
+            .unwrap_or_else(|| "Terminal".to_owned())
     }
 
     fn sync_tabs_chrome(&mut self, now: f64) {
@@ -705,13 +845,13 @@ impl WindowState {
             .iter()
             .enumerate()
             .map(|(i, tab)| WinTabItem {
-                id: self.tab_ids.get(i).copied().unwrap_or(i as u64 + 1),
-                title: self.tab_title_at(i),
+                id: tab.id,
+                title: tab.display_title(),
                 active: i == self.active,
-                activity: tab.tab_activity().activity,
+                activity: tab.tab_activity(),
             })
             .collect();
-        self.active_mut().set_win_tabs(items, visible, now);
+        self.chrome.set_win_tabs(items, visible, now);
     }
 
     fn switch_to_tab(&mut self, target: usize, now: f64) {
@@ -720,28 +860,32 @@ impl WindowState {
         }
         let maximized = unsafe { IsZoomed(self.hwnd) }.as_bool();
         self.hovered_popup_item = false;
-        self.active_mut().close_win_popup(now);
-        let from_rect = self.active().win_tab_rect(self.active);
+        self.chrome.close_win_popup(now);
+        let from_rect = self.chrome.win_tab_rect(self.active);
         self.active = target;
         self.hovered_tab = None;
         self.hovered_caption = None;
         self.pressed_caption = None;
-        let window_active = self.window_active;
-        self.active_mut().set_win_tab_hover(None, now);
-        self.active_mut().set_win_caption_hover(None, now);
-        self.active_mut().set_win_caption_pressed(None, now);
-        self.active_mut().set_win_window_active(window_active, now);
-        self.active_mut().set_win_maximized(maximized, now);
+        self.hovered_divider = None;
+        self.dragging_divider = None;
+        self.selecting = false;
+        self.autoscroll_pos = None;
+        self.chrome.set_win_tab_hover(None, now);
+        self.chrome.set_win_caption_hover(None, now);
+        self.chrome.set_win_caption_pressed(None, now);
+        self.chrome.set_win_window_active(self.window_active, now);
+        self.chrome.set_win_maximized(maximized, now);
+        self.relayout_active_tab(now);
         self.sync_title();
         self.sync_tabs_chrome(now);
-        self.active_mut().animate_win_tab_switch(from_rect, now);
+        self.chrome.animate_win_tab_switch(from_rect, now);
     }
 
     fn cancel_plus_press(&mut self, now: f64) {
         if self.plus_press_start.take().is_some() {
             let _ = unsafe { KillTimer(Some(self.hwnd), PLUS_HOLD_TIMER_ID) };
             let _ = unsafe { ReleaseCapture() };
-            self.active_mut().set_win_plus_press(None, now);
+            self.chrome.set_win_plus_press(None, now);
         }
     }
 
@@ -750,9 +894,7 @@ impl WindowState {
             if release_capture {
                 let _ = unsafe { ReleaseCapture() };
             }
-            for tab in &mut self.tabs {
-                tab.set_win_tab_drag(None, now);
-            }
+            self.chrome.set_win_tab_drag(None, now);
         }
     }
 
@@ -761,15 +903,7 @@ impl WindowState {
             return;
         }
         let tab = self.tabs.remove(from);
-        let label = self.tab_labels.remove(from);
-        let id = self.tab_ids.remove(from);
-        let shell = self.tab_shells.remove(from);
-        let custom = self.tab_custom_titles.remove(from);
         self.tabs.insert(to, tab);
-        self.tab_labels.insert(to, label);
-        self.tab_ids.insert(to, id);
-        self.tab_shells.insert(to, shell);
-        self.tab_custom_titles.insert(to, custom);
         self.active = to;
         self.sync_title();
         self.sync_tabs_chrome(now);
@@ -784,30 +918,27 @@ impl WindowState {
     }
 
     fn new_tab_with_shell_at(&mut self, shell: Option<&str>, insert_idx: usize, now: f64) {
-        let Ok(mut renderer) = Renderer::new(Rc::clone(&self.ctx), self.scale) else {
+        let Some(renderer) = self.create_pane_renderer(shell, now) else {
             return;
         };
         self.cancel_tab_drag(now, true);
-        let from_rect = self.active().win_tab_rect(self.active);
+        let from_rect = self.chrome.win_tab_rect(self.active);
         let id = self.next_tab_id;
         self.next_tab_id += 1;
-        renderer.resize(f64::from(self.width), f64::from(self.height), self.scale);
-        renderer.set_win_maximized(unsafe { IsZoomed(self.hwnd) }.as_bool(), now);
-        renderer.set_win_window_active(self.window_active, now);
-        renderer.start_clock(now);
-        renderer.start_session_with_shell(shell);
-        renderer.pacer.wake_once(now);
+        let tab = WinTab::new(
+            id,
+            shell_display_label(shell),
+            shell.map(str::to_owned),
+            renderer,
+        );
         let pos = insert_idx.min(self.tabs.len());
-        self.tabs.insert(pos, renderer);
-        self.tab_labels.insert(pos, shell_display_label(shell));
-        self.tab_ids.insert(pos, id);
-        self.tab_shells.insert(pos, shell.map(str::to_owned));
-        self.tab_custom_titles.insert(pos, None);
+        self.tabs.insert(pos, tab);
         self.active = pos;
+        self.relayout_active_tab(now);
         self.sync_title();
         self.sync_tabs_chrome(now);
-        self.active_mut().animate_win_tab_open(id, now);
-        self.active_mut().animate_win_tab_switch(from_rect, now);
+        self.chrome.animate_win_tab_open(id, now);
+        self.chrome.animate_win_tab_switch(from_rect, now);
     }
 
     fn toggle_input_dock(&mut self, now: f64) {
@@ -816,7 +947,9 @@ impl WindowState {
             .borrow_mut()
             .set(mt_core::Field::InputDock, &mt_core::Value::Bool(next));
         for tab in &mut self.tabs {
-            tab.set_local_dock_enabled(next, now);
+            for pane in &mut tab.panes {
+                pane.renderer.set_local_dock_enabled(next, now);
+            }
         }
         if changed {
             super::settings_window::mark_dirty_if_open();
@@ -826,7 +959,9 @@ impl WindowState {
     fn force_close_window(&mut self) {
         save_window_placement(self.hwnd);
         for tab in &mut self.tabs {
-            tab.close_session();
+            for pane in &mut tab.panes {
+                pane.renderer.close_session();
+            }
         }
         let _ = unsafe { DestroyWindow(self.hwnd) };
     }
@@ -835,7 +970,47 @@ impl WindowState {
         use mt_core::CloseRisk;
         use mt_core::settings::ConfirmCloseMode;
 
+        if let PendingWinClose::Pane(tab_idx, pane_id) = action {
+            let pane = self.tabs.get(tab_idx)?.pane(pane_id)?;
+            let last_pane_in_window = self.tabs.len() == 1 && self.tabs[tab_idx].panes.len() <= 1;
+            let (title, button, verb) = if last_pane_in_window {
+                ("Close Window?", "Close Window", "Closing the window")
+            } else {
+                ("Close Pane?", "Close Pane", "Closing the pane")
+            };
+            match pane.renderer.confirm_close_mode() {
+                ConfirmCloseMode::Never => return None,
+                ConfirmCloseMode::Always => {
+                    return Some((
+                        title.to_owned(),
+                        format!("{verb} will terminate its terminal session."),
+                        button.to_owned(),
+                    ));
+                }
+                ConfirmCloseMode::Running => {
+                    let risk = pane.renderer.close_risk();
+                    if risk == CloseRisk::Safe {
+                        return None;
+                    }
+                    let detail = match risk {
+                        CloseRisk::Running(Some(name)) => {
+                            format!("{name} is still running. {verb} will terminate it.")
+                        }
+                        CloseRisk::Running(None) => {
+                            format!("A process is still running. {verb} will terminate it.")
+                        }
+                        CloseRisk::UnknownAlive => format!(
+                            "Metalterm could not verify that the terminal is idle. {verb} may terminate a running process."
+                        ),
+                        CloseRisk::Safe => unreachable!(),
+                    };
+                    return Some((title.to_owned(), detail, button.to_owned()));
+                }
+            }
+        }
+
         let indices: Vec<usize> = match action {
+            PendingWinClose::Pane(_, _) => unreachable!(),
             PendingWinClose::Tab(idx) => {
                 if idx >= self.tabs.len() {
                     return None;
@@ -866,24 +1041,27 @@ impl WindowState {
                 "Close Tabs to the Right",
                 "Closing those tabs",
             ),
-            PendingWinClose::Tab(_) | PendingWinClose::Window => {
+            PendingWinClose::Tab(_) | PendingWinClose::Window | PendingWinClose::Pane(_, _) => {
                 ("Close Window?", "Close Window", "Closing the window")
             }
         };
 
         let mut any_always = false;
+        let mut any_running_policy = false;
         let mut first_risk: Option<CloseRisk> = None;
+        let mut pane_count = 0usize;
         for &i in &indices {
-            let tab = &self.tabs[i];
-            match tab.confirm_close_mode() {
-                ConfirmCloseMode::Never => continue,
-                ConfirmCloseMode::Always => {
-                    any_always = true;
-                }
-                ConfirmCloseMode::Running => {
-                    let risk = tab.close_risk();
-                    if risk != CloseRisk::Safe && first_risk.is_none() {
-                        first_risk = Some(risk);
+            for pane in &self.tabs[i].panes {
+                pane_count += 1;
+                match pane.renderer.confirm_close_mode() {
+                    ConfirmCloseMode::Never => continue,
+                    ConfirmCloseMode::Always => any_always = true,
+                    ConfirmCloseMode::Running => {
+                        any_running_policy = true;
+                        let risk = pane.renderer.close_risk();
+                        if risk != CloseRisk::Safe && first_risk.is_none() {
+                            first_risk = Some(risk);
+                        }
                     }
                 }
             }
@@ -905,9 +1083,6 @@ impl WindowState {
             return Some((title.to_owned(), detail, button.to_owned()));
         }
 
-        let any_running_policy = indices
-            .iter()
-            .any(|&i| self.tabs[i].confirm_close_mode() == ConfirmCloseMode::Running);
         if indices.len() > 1 && any_running_policy {
             let detail = format!(
                 "This action will close {} open tabs and terminate their terminal sessions.",
@@ -917,7 +1092,7 @@ impl WindowState {
         }
 
         if any_always {
-            let detail = if indices.len() == 1 {
+            let detail = if pane_count == 1 {
                 format!("{verb} will terminate its terminal session.")
             } else {
                 format!("{verb} will terminate all terminal sessions in them.")
@@ -934,9 +1109,10 @@ impl WindowState {
             self.cancel_plus_press(now);
             self.middle_close_tab = None;
             self.hovered_popup_item = false;
+            self.chrome.close_win_popup(now);
             self.hovered_confirm_btn = false;
             self.pending_close = Some(action);
-            self.active_mut().open_win_confirm(title, detail, btn, now);
+            self.chrome.open_win_confirm(title, detail, btn, now);
         } else {
             self.perform_close_action(action, now);
         }
@@ -944,6 +1120,7 @@ impl WindowState {
 
     fn perform_close_action(&mut self, action: PendingWinClose, now: f64) {
         match action {
+            PendingWinClose::Pane(tab_idx, pane_id) => self.close_pane_at(tab_idx, pane_id, now),
             PendingWinClose::Tab(idx) => self.close_tab_at(idx, now),
             PendingWinClose::OtherTabs(keep) => self.close_other_tabs(keep, now),
             PendingWinClose::TabsToRight(keep) => self.close_tabs_to_right(keep, now),
@@ -958,6 +1135,30 @@ impl WindowState {
         }
     }
 
+    fn close_pane_at(&mut self, tab_idx: usize, pane_id: PaneId, now: f64) {
+        if tab_idx >= self.tabs.len() {
+            return;
+        }
+        if self.tabs[tab_idx].panes.len() <= 1 {
+            self.close_tab_at(tab_idx, now);
+            return;
+        }
+        if let Some(pane) = self.tabs[tab_idx].pane_mut(pane_id) {
+            pane.renderer.close_session();
+        }
+        self.tabs[tab_idx].remove_pane(pane_id);
+        self.selecting = false;
+        self.autoscroll_pos = None;
+        self.dragging_divider = None;
+        self.hovered_divider = None;
+        if tab_idx == self.active {
+            self.relayout_active_tab(now);
+        }
+        self.sync_title();
+        self.sync_tabs_chrome(now);
+        self.chrome.pacer.wake_once(now);
+    }
+
     fn close_tab_at(&mut self, idx: usize, now: f64) {
         if idx >= self.tabs.len() {
             return;
@@ -965,38 +1166,31 @@ impl WindowState {
         self.cancel_tab_drag(now, true);
         self.middle_close_tab = None;
         self.hovered_popup_item = false;
-        self.active_mut().close_win_popup(now);
+        self.chrome.close_win_popup(now);
         let closed_title = self.tab_title_at(idx);
         let was_active = idx == self.active;
         if self.tabs.len() == 1 {
             self.force_close_window();
             return;
         }
-        self.tabs[idx].close_session();
+        for pane in &mut self.tabs[idx].panes {
+            pane.renderer.close_session();
+        }
         self.tabs.remove(idx);
-        if idx < self.tab_labels.len() {
-            self.tab_labels.remove(idx);
-        }
-        if idx < self.tab_ids.len() {
-            self.tab_ids.remove(idx);
-        }
-        if idx < self.tab_shells.len() {
-            self.tab_shells.remove(idx);
-        }
-        if idx < self.tab_custom_titles.len() {
-            self.tab_custom_titles.remove(idx);
-        }
         if self.active >= self.tabs.len() {
             self.active = self.tabs.len() - 1;
         } else if idx < self.active {
             self.active -= 1;
         }
         self.hovered_tab = None;
-        self.active_mut().set_win_tab_hover(None, now);
-        self.active_mut().pacer.wake_once(now);
+        self.dragging_divider = None;
+        self.hovered_divider = None;
+        self.chrome.set_win_tab_hover(None, now);
+        self.chrome.pacer.wake_once(now);
+        self.relayout_active_tab(now);
         self.sync_title();
         self.sync_tabs_chrome(now);
-        self.active_mut()
+        self.chrome
             .animate_win_tab_close(idx, closed_title, was_active, now);
     }
 
@@ -1007,31 +1201,22 @@ impl WindowState {
         self.cancel_tab_drag(now, true);
         self.middle_close_tab = None;
         self.hovered_popup_item = false;
+        self.chrome.close_win_popup(now);
         for (i, tab) in self.tabs.iter_mut().enumerate() {
-            tab.close_win_popup(now);
             if i != keep_idx {
-                tab.close_session();
+                for pane in &mut tab.panes {
+                    pane.renderer.close_session();
+                }
             }
         }
-        let kept_tab = self.tabs.swap_remove(keep_idx);
-        let kept_label = self.tab_labels.swap_remove(keep_idx);
-        let kept_id = self.tab_ids.swap_remove(keep_idx);
-        let kept_shell = self.tab_shells.swap_remove(keep_idx);
-        let kept_custom = self.tab_custom_titles.swap_remove(keep_idx);
+        let kept = self.tabs.swap_remove(keep_idx);
         self.tabs.clear();
-        self.tabs.push(kept_tab);
-        self.tab_labels.clear();
-        self.tab_labels.push(kept_label);
-        self.tab_ids.clear();
-        self.tab_ids.push(kept_id);
-        self.tab_shells.clear();
-        self.tab_shells.push(kept_shell);
-        self.tab_custom_titles.clear();
-        self.tab_custom_titles.push(kept_custom);
+        self.tabs.push(kept);
         self.active = 0;
         self.hovered_tab = None;
-        self.active_mut().set_win_tab_hover(None, now);
-        self.active_mut().pacer.wake_once(now);
+        self.chrome.set_win_tab_hover(None, now);
+        self.chrome.pacer.wake_once(now);
+        self.relayout_active_tab(now);
         self.sync_title();
         self.sync_tabs_chrome(now);
     }
@@ -1043,38 +1228,84 @@ impl WindowState {
         self.cancel_tab_drag(now, true);
         self.middle_close_tab = None;
         self.hovered_popup_item = false;
-        self.active_mut().close_win_popup(now);
+        self.chrome.close_win_popup(now);
         for tab in &mut self.tabs[keep_idx + 1..] {
-            tab.close_session();
+            for pane in &mut tab.panes {
+                pane.renderer.close_session();
+            }
         }
-        let target_len = keep_idx + 1;
-        self.tabs.truncate(target_len);
-        self.tab_labels.truncate(target_len);
-        self.tab_ids.truncate(target_len);
-        self.tab_shells.truncate(target_len);
-        self.tab_custom_titles.truncate(target_len);
+        self.tabs.truncate(keep_idx + 1);
         if self.active >= self.tabs.len() {
             self.active = self.tabs.len() - 1;
         }
         self.hovered_tab = None;
-        self.active_mut().set_win_tab_hover(None, now);
-        self.active_mut().pacer.wake_once(now);
+        self.chrome.set_win_tab_hover(None, now);
+        self.chrome.pacer.wake_once(now);
+        self.relayout_active_tab(now);
         self.sync_title();
         self.sync_tabs_chrome(now);
     }
 
     fn close_active_tab(&mut self, now: f64) {
-        self.request_close(PendingWinClose::Tab(self.active), now);
+        if self.active_tab().panes.len() > 1 {
+            let focused = self.active_tab().focused;
+            self.request_close(PendingWinClose::Pane(self.active, focused), now);
+        } else {
+            self.request_close(PendingWinClose::Tab(self.active), now);
+        }
+    }
+
+    fn split_active_pane(&mut self, axis: SplitAxis, now: f64) {
+        let shell = self.active_tab().shell.clone();
+        let Some(renderer) = self.create_pane_renderer(shell.as_deref(), now) else {
+            return;
+        };
+        self.selecting = false;
+        self.autoscroll_pos = None;
+        self.active_tab_mut().split_focused(axis, renderer);
+        self.relayout_active_tab(now);
+        self.sync_title();
+        self.sync_tabs_chrome(now);
+    }
+
+    fn toggle_pane_zoom(&mut self, now: f64) {
+        if self.active_tab().panes.len() <= 1 {
+            return;
+        }
+        self.active_tab_mut().zoomed = !self.active_tab().zoomed;
+        self.relayout_active_tab(now);
+    }
+
+    fn focus_pane(&mut self, id: PaneId, now: f64) {
+        if self.active_tab().focused == id || self.active_tab().pane(id).is_none() {
+            return;
+        }
+        self.selecting = false;
+        self.autoscroll_pos = None;
+        self.active_tab_mut().focused = id;
+        self.active_tab_mut().sync_focus_states(now);
+        self.sync_title();
+        self.sync_tabs_chrome(now);
+    }
+
+    fn open_new_window(&self) {
+        let mut rc = RECT::default();
+        let pos = if unsafe { GetWindowRect(self.hwnd, &mut rc) }.is_ok() {
+            Some((rc.left + 28, rc.top + 28))
+        } else {
+            None
+        };
+        let _ = super::spawn_window(None, pos, None);
     }
 
     fn open_tab_switcher(&mut self, now: f64) {
         self.cancel_tab_drag(now, true);
         self.cancel_plus_press(now);
         self.hovered_popup_item = false;
-        self.active_mut().close_win_popup(now);
+        self.chrome.close_win_popup(now);
         self.hovered_switcher_row = false;
         let active = self.active;
-        self.active_mut().open_win_switcher(active, now);
+        self.chrome.open_win_switcher(active, now);
     }
 
     fn open_tab_rename(&mut self, idx: usize, now: f64) {
@@ -1084,21 +1315,20 @@ impl WindowState {
         self.cancel_tab_drag(now, true);
         self.cancel_plus_press(now);
         self.hovered_popup_item = false;
-        self.active_mut().close_win_popup(now);
+        self.chrome.close_win_popup(now);
         self.hovered_rename_btn = false;
-        let current = self
-            .tab_custom_titles
-            .get(idx)
-            .and_then(|t| t.clone())
+        let current = self.tabs[idx]
+            .custom_title
+            .clone()
             .unwrap_or_else(|| self.tab_title_at(idx));
-        self.active_mut().open_win_rename(idx, current, now);
+        self.chrome.open_win_rename(idx, current, now);
     }
 
     fn commit_tab_rename(&mut self, tab_idx: usize, title: String, now: f64) {
         self.hovered_rename_btn = false;
-        if tab_idx < self.tab_custom_titles.len() {
+        if let Some(tab) = self.tabs.get_mut(tab_idx) {
             let trimmed = title.trim();
-            self.tab_custom_titles[tab_idx] = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+            tab.custom_title = (!trimmed.is_empty()).then(|| trimmed.to_owned());
         }
         self.sync_title();
         self.sync_tabs_chrome(now);
@@ -1107,15 +1337,19 @@ impl WindowState {
     fn clear_chrome_hover(&mut self, now: f64) {
         if self.hovered_caption.is_some() {
             self.hovered_caption = None;
-            self.active_mut().set_win_caption_hover(None, now);
+            self.chrome.set_win_caption_hover(None, now);
         }
         if self.hovered_settings_button {
             self.hovered_settings_button = false;
-            self.active_mut().set_settings_button_hovered(false, now);
+            self.chrome.set_settings_button_hovered(false, now);
         }
         if self.hovered_tab.is_some() {
             self.hovered_tab = None;
-            self.active_mut().set_win_tab_hover(None, now);
+            self.chrome.set_win_tab_hover(None, now);
+        }
+        if self.hovered_divider.is_some() {
+            self.hovered_divider = None;
+            self.sync_dividers_chrome(now);
         }
     }
 
@@ -1126,13 +1360,17 @@ impl WindowState {
             CMD_PASTE => self.paste_clipboard(now),
             CMD_NEW_TAB => self.new_tab(now),
             CMD_TOGGLE_DOCK => self.toggle_input_dock(now),
+            CMD_SPLIT_RIGHT => self.split_active_pane(SplitAxis::Vertical, now),
+            CMD_SPLIT_DOWN => self.split_active_pane(SplitAxis::Horizontal, now),
+            CMD_TOGGLE_ZOOM => self.toggle_pane_zoom(now),
+            CMD_NEW_WINDOW => self.open_new_window(),
             CMD_CLEAR => self.active_mut().clear_screen(now),
             CMD_FIND => self.active_mut().toggle_overlay(OverlayKind::Find, now),
             CMD_PALETTE => self.active_mut().toggle_overlay(OverlayKind::Palette, now),
             CMD_SETTINGS => self.open_settings_window(),
             CMD_TAB_DUPLICATE => {
                 let idx = popup_tab.unwrap_or(self.active).min(self.tabs.len().saturating_sub(1));
-                let shell = self.tab_shells.get(idx).cloned().flatten();
+                let shell = self.tabs[idx].shell.clone();
                 self.new_tab_with_shell_at(shell.as_deref(), (idx + 1).min(self.tabs.len()), now);
             }
             CMD_TAB_RENAME => {
@@ -1178,13 +1416,13 @@ impl WindowState {
                 accent_dot: true,
             })
             .collect();
-        let anchor = if let Some([x, y, _, h]) = self.active().win_plus_button_rect() {
+        let anchor = if let Some([x, y, _, h]) = self.chrome.win_plus_button_rect() {
             [x, y + h + 6.0 * self.scale]
         } else {
             [12.0 * self.scale, 36.0 * self.scale]
         };
         self.hovered_popup_item = false;
-        self.active_mut().open_win_popup(
+        self.chrome.open_win_popup(
             anchor,
             Some("NEW TERMINAL".to_owned()),
             items,
@@ -1239,13 +1477,13 @@ impl WindowState {
                 accent_dot: false,
             },
         ];
-        let anchor = if let Some([x, y, _, h]) = self.active().win_tab_rect(idx) {
+        let anchor = if let Some([x, y, _, h]) = self.chrome.win_tab_rect(idx) {
             [x, y + h + 4.0 * self.scale]
         } else {
             click_pt
         };
         self.hovered_popup_item = false;
-        self.active_mut()
+        self.chrome
             .open_win_popup(anchor, Some("TAB".to_owned()), items, now);
     }
 
@@ -1279,7 +1517,8 @@ impl WindowState {
 
     fn handle_shell_action(&mut self, action: ShellAction, now: f64) {
         match action {
-            ShellAction::NewTab | ShellAction::SplitPane => self.new_tab(now),
+            ShellAction::NewTab => self.new_tab(now),
+            ShellAction::SplitPane => self.split_active_pane(SplitAxis::Vertical, now),
             ShellAction::NextTab => {
                 if self.tabs.len() > 1 {
                     let target = (self.active + 1) % self.tabs.len();
@@ -1311,10 +1550,29 @@ impl WindowState {
             AppShortcut::ZoomOut => self.active_mut().shrink_font_size(),
             AppShortcut::ZoomReset => self.active_mut().reset_font_size(),
             AppShortcut::NewTab => self.new_tab(now),
+            AppShortcut::NewWindow => self.open_new_window(),
             AppShortcut::CloseTab => self.close_active_tab(now),
             AppShortcut::NextTab => self.handle_shell_action(ShellAction::NextTab, now),
             AppShortcut::PrevTab => self.handle_shell_action(ShellAction::PreviousTab, now),
             AppShortcut::ShowAllTabs => self.open_tab_switcher(now),
+            AppShortcut::SplitRight => self.split_active_pane(SplitAxis::Vertical, now),
+            AppShortcut::SplitDown => self.split_active_pane(SplitAxis::Horizontal, now),
+            AppShortcut::TogglePaneZoom => self.toggle_pane_zoom(now),
+            AppShortcut::FocusPane(dir) => {
+                if let Some(id) = self.active_tab().navigate(dir) {
+                    self.focus_pane(id, now);
+                }
+            }
+            AppShortcut::NextPane => {
+                if let Some(id) = self.active_tab().cycle_focus(1) {
+                    self.focus_pane(id, now);
+                }
+            }
+            AppShortcut::PrevPane => {
+                if let Some(id) = self.active_tab().cycle_focus(-1) {
+                    self.focus_pane(id, now);
+                }
+            }
             AppShortcut::SelectTab(idx) => {
                 let target = if idx >= 8 {
                     self.tabs.len().saturating_sub(1)
@@ -1330,6 +1588,8 @@ impl WindowState {
 
     fn show_context_menu(&mut self, anchor: [f64; 2], now: f64) {
         let has_selection = self.active().selected_text().is_some();
+        let multi_pane = self.active_tab().panes.len() > 1;
+        let zoomed = self.active_tab().zoomed;
         let shells = mt_core::available_windows_shells();
         self.popup_shells = shells.iter().map(|p| p.command.clone()).collect();
 
@@ -1347,7 +1607,7 @@ impl WindowState {
             accent_dot,
         };
 
-        let mut items = Vec::with_capacity(9 + shells.len());
+        let mut items = Vec::with_capacity(14 + shells.len());
         items.push(item(
             CMD_COPY,
             "Copy".to_owned(),
@@ -1372,13 +1632,49 @@ impl WindowState {
             true,
             false,
         ));
+        items.push(item(
+            CMD_NEW_WINDOW,
+            "New Window".to_owned(),
+            Some("Ctrl+Shift+N"),
+            true,
+            false,
+            false,
+        ));
+        items.push(item(
+            CMD_SPLIT_RIGHT,
+            "Split Right".to_owned(),
+            Some("Ctrl+Shift+D"),
+            true,
+            true,
+            false,
+        ));
+        items.push(item(
+            CMD_SPLIT_DOWN,
+            "Split Down".to_owned(),
+            Some("Ctrl+Shift+E"),
+            true,
+            false,
+            false,
+        ));
+        items.push(item(
+            CMD_TOGGLE_ZOOM,
+            if zoomed {
+                "Unzoom Pane".to_owned()
+            } else {
+                "Zoom Pane".to_owned()
+            },
+            Some("Ctrl+Shift+Enter"),
+            multi_pane,
+            false,
+            false,
+        ));
         for (idx, prof) in shells.iter().enumerate() {
             items.push(item(
                 CMD_SHELL_BASE + idx as u32,
                 format!("New {}", prof.label),
                 None,
                 true,
-                false,
+                idx == 0,
                 true,
             ));
         }
@@ -1429,7 +1725,7 @@ impl WindowState {
         ));
 
         self.hovered_popup_item = false;
-        self.active_mut().open_win_popup(anchor, None, items, now);
+        self.chrome.open_win_popup(anchor, None, items, now);
     }
 
     fn resize_all(&mut self, width: u32, height: u32) {
@@ -1439,15 +1735,24 @@ impl WindowState {
             return;
         }
         let _ = self.surface.resize(&self.ctx.gpu, width, height);
-        for tab in &mut self.tabs {
-            tab.resize(f64::from(width), f64::from(height), self.scale);
+        self.chrome
+            .resize(f64::from(width), f64::from(height), self.scale);
+        let now = current_time();
+        let body = self.body_rect();
+        let scale = self.scale;
+        for (i, tab) in self.tabs.iter_mut().enumerate() {
+            if i != self.active {
+                let _ = tab.layout(body, scale);
+            }
         }
+        self.relayout_active_tab(now);
     }
 
     fn update_ime_window(&self) {
-        let [x, y, _w, h] = self.active().input_method_rect();
-        let px_x = x.round() as i32;
-        let px_y = y.round() as i32;
+        let pane = self.active_tab().focused_pane();
+        let [x, y, _w, h] = pane.renderer.input_method_rect();
+        let px_x = (pane.rect[0] + x).round() as i32;
+        let px_y = (pane.rect[1] + y).round() as i32;
         let line_h = h.ceil() as i32;
         unsafe {
             let himc = ImmGetContext(self.hwnd);
@@ -1525,10 +1830,10 @@ impl WindowState {
         let now = current_time();
         let (x, y) = Self::point_from_lparam(lparam);
 
-        if self.active().win_confirm_open() {
+        if self.chrome.win_confirm_open() {
             if pressed && button == Button::Left {
                 match self
-                    .active_mut()
+                    .chrome
                     .win_confirm_click([f64::from(x), f64::from(y)], now)
                 {
                     Some(WinConfirmResult::Confirm) => self.execute_pending_close(now),
@@ -1542,10 +1847,10 @@ impl WindowState {
             return;
         }
 
-        if self.active().win_rename_open() {
+        if self.chrome.win_rename_open() {
             if pressed && button == Button::Left {
                 match self
-                    .active_mut()
+                    .chrome
                     .win_rename_click([f64::from(x), f64::from(y)], now)
                 {
                     Some(WinRenameResult::Commit { tab_idx, title }) => {
@@ -1560,10 +1865,10 @@ impl WindowState {
             return;
         }
 
-        if self.active().win_switcher_open() {
+        if self.chrome.win_switcher_open() {
             if pressed && button == Button::Left {
                 match self
-                    .active_mut()
+                    .chrome
                     .win_switcher_click([f64::from(x), f64::from(y)], now)
                 {
                     Some(WinSwitcherResult::Select(idx)) => {
@@ -1581,20 +1886,20 @@ impl WindowState {
 
         if !pressed && button == Button::Left && self.plus_menu_opened {
             self.plus_menu_opened = false;
-            if self.active().win_popup_open()
-                && let Some(id) = self.active().win_popup_hit_item([f64::from(x), f64::from(y)])
+            if self.chrome.win_popup_open()
+                && let Some(id) = self.chrome.win_popup_hit_item([f64::from(x), f64::from(y)])
             {
                 self.hovered_popup_item = false;
-                self.active_mut().close_win_popup(now);
+                self.chrome.close_win_popup(now);
                 self.handle_popup_command(id, now);
             }
             return;
         }
 
-        if self.active().win_popup_open() {
+        if self.chrome.win_popup_open() {
             if pressed && button == Button::Left {
                 match self
-                    .active_mut()
+                    .chrome
                     .win_popup_click([f64::from(x), f64::from(y)], now)
                 {
                     Some(Some(id)) => {
@@ -1608,27 +1913,180 @@ impl WindowState {
             }
             if pressed && button == Button::Right {
                 self.hovered_popup_item = false;
-                self.active_mut().close_win_popup(now);
+                self.chrome.close_win_popup(now);
             } else {
                 return;
             }
         }
 
-        if self.active().overlay_has_focus() {
-            if pressed && button == Button::Left {
-                if let Some(action) = self
-                    .active_mut()
-                    .overlay_click([f64::from(x), f64::from(y)], now)
-                {
-                    self.handle_shell_action(action, now);
+        if button == Button::Left && !pressed && self.dragging_divider.take().is_some() {
+            let _ = unsafe { ReleaseCapture() };
+            self.sync_dividers_chrome(now);
+            return;
+        }
+
+        if button == Button::Left
+            && pressed
+            && !self.active().overlay_has_focus()
+            && f64::from(y) >= self.chrome.win_header_height()
+            && let Some(div_idx) =
+                WinTab::hit_test_divider(&self.dividers, [f64::from(x), f64::from(y)], self.scale)
+        {
+            let path = self.dividers[div_idx].path.clone();
+            let dbl_secs = f64::from(unsafe { GetDoubleClickTime() }) / 1000.0;
+            let is_double = self.last_divider_click_path.as_deref() == Some(path.as_slice())
+                && (now - self.last_divider_click_time) <= dbl_secs;
+            if is_double {
+                self.last_divider_click_path = None;
+                self.active_tab_mut().set_divider_ratio(&path, 0.5);
+                self.relayout_active_tab(now);
+                return;
+            }
+            self.last_divider_click_time = now;
+            self.last_divider_click_path = Some(path.clone());
+            self.dragging_divider = Some(path);
+            unsafe { SetCapture(self.hwnd) };
+            self.sync_dividers_chrome(now);
+            return;
+        }
+
+        if button == Button::Left && pressed {
+            if let Some(cap) = self.chrome.win_caption_hit_test([f64::from(x), f64::from(y)]) {
+                match cap {
+                    WinCaptionButton::Minimize => {
+                        let _ = unsafe { ShowWindow(self.hwnd, SW_MINIMIZE) };
+                    }
+                    WinCaptionButton::Maximize => {
+                        let cmd = if unsafe { IsZoomed(self.hwnd) }.as_bool() {
+                            SW_RESTORE
+                        } else {
+                            SW_MAXIMIZE
+                        };
+                        let _ = unsafe { ShowWindow(self.hwnd, cmd) };
+                    }
+                    WinCaptionButton::Close => {
+                        let _ = unsafe { PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+                    }
                 }
+                return;
+            }
+            if self.chrome.settings_button_hit_test([f64::from(x), f64::from(y)]) {
+                self.open_settings_window();
+                return;
+            }
+            if let Some(hit) = self.chrome.win_tab_hit_test([f64::from(x), f64::from(y)]) {
+                match hit {
+                    WinTabHit::Tab(idx) => {
+                        let dbl_secs = f64::from(unsafe { GetDoubleClickTime() }) / 1000.0;
+                        let is_double = self.last_tab_click_idx == Some(idx)
+                            && (now - self.last_tab_click_time) <= dbl_secs
+                            && (x - self.last_tab_click_pos.0).abs() <= 4
+                            && (y - self.last_tab_click_pos.1).abs() <= 4;
+                        if is_double {
+                            self.last_tab_click_idx = None;
+                            self.switch_to_tab(idx, now);
+                            self.open_tab_rename(idx, now);
+                            return;
+                        }
+                        self.last_tab_click_time = now;
+                        self.last_tab_click_pos = (x, y);
+                        self.last_tab_click_idx = Some(idx);
+                        self.switch_to_tab(idx, now);
+                        if let Some(rect) = self.chrome.win_tab_rect(idx) {
+                            self.tab_drag = Some(WinTabDragState {
+                                tab_idx: idx,
+                                start_x: f64::from(x),
+                                grab_offset_x: f64::from(x) - rect[0],
+                                dragging: false,
+                            });
+                            unsafe { SetCapture(self.hwnd) };
+                        }
+                    }
+                    WinTabHit::Close(idx) => self.request_close(PendingWinClose::Tab(idx), now),
+                    WinTabHit::NewTab => {
+                        self.plus_press_start = Some(now);
+                        self.plus_menu_opened = false;
+                        unsafe { SetCapture(self.hwnd) };
+                        unsafe { SetTimer(Some(self.hwnd), PLUS_HOLD_TIMER_ID, PLUS_LONG_PRESS_MS, None) };
+                        self.chrome.set_win_plus_press(Some(now), now);
+                    }
+                }
+                return;
+            }
+        } else if button == Button::Left && !pressed {
+            if self.tab_drag.is_some() {
+                self.cancel_tab_drag(now, true);
+                return;
+            }
+            if self.plus_press_start.is_some() {
+                let on_plus = self.chrome.win_tab_hit_test([f64::from(x), f64::from(y)])
+                    == Some(WinTabHit::NewTab);
+                let already_opened = self.plus_menu_opened;
+                self.cancel_plus_press(now);
+                self.plus_menu_opened = false;
+                if !already_opened && on_plus {
+                    self.new_tab(now);
+                }
+                return;
+            }
+        } else if button == Button::Middle {
+            if pressed {
+                if let Some(WinTabHit::Tab(idx) | WinTabHit::Close(idx)) =
+                    self.chrome.win_tab_hit_test([f64::from(x), f64::from(y)])
+                {
+                    self.middle_close_tab = Some(idx);
+                    unsafe { SetCapture(self.hwnd) };
+                    return;
+                }
+            } else if let Some(idx) = self.middle_close_tab.take() {
+                let _ = unsafe { ReleaseCapture() };
+                if matches!(
+                    self.chrome.win_tab_hit_test([f64::from(x), f64::from(y)]),
+                    Some(WinTabHit::Tab(h) | WinTabHit::Close(h)) if h == idx
+                ) {
+                    self.request_close(PendingWinClose::Tab(idx), now);
+                }
+                return;
+            }
+        } else if button == Button::Right && pressed {
+            match self.chrome.win_tab_hit_test([f64::from(x), f64::from(y)]) {
+                Some(WinTabHit::NewTab) => {
+                    self.show_shell_picker_menu(now);
+                    return;
+                }
+                Some(WinTabHit::Tab(idx) | WinTabHit::Close(idx)) => {
+                    self.show_tab_context_menu(idx, [f64::from(x), f64::from(y)], now);
+                    return;
+                }
+                None => {}
+            }
+        }
+
+        if pressed
+            && !self.active().overlay_has_focus()
+            && f64::from(y) >= self.chrome.win_header_height()
+            && let Some(pid) = self.active_tab().pane_at([f64::from(x), f64::from(y)])
+        {
+            self.focus_pane(pid, now);
+        }
+
+        let prect = self.active_tab().focused_pane().rect;
+        let lx = f64::from(x) - prect[0];
+        let ly = f64::from(y) - prect[1];
+
+        if self.active().overlay_has_focus() {
+            if pressed
+                && button == Button::Left
+                && let Some(action) = self.active_mut().overlay_click([lx, ly], now)
+            {
+                self.handle_shell_action(action, now);
             }
             return;
         }
 
         let mods = Self::win_mouse_mods(wparam);
-        let cell = self.active().grid_cell_at(f64::from(x), f64::from(y));
-        let px = Some((x.max(0) as u32, y.max(0) as u32));
+        let cell = self.active().grid_cell_at(lx, ly);
+        let px = Some((lx.max(0.0) as u32, ly.max(0.0) as u32));
 
         if !mods.shift
             && self.active().mouse_tracking_active()
@@ -1649,70 +2107,6 @@ impl WindowState {
 
         if button == Button::Left {
             if pressed {
-                if let Some(cap) = self.active().win_caption_hit_test([f64::from(x), f64::from(y)]) {
-                    match cap {
-                        WinCaptionButton::Minimize => {
-                            let _ = unsafe { ShowWindow(self.hwnd, SW_MINIMIZE) };
-                        }
-                        WinCaptionButton::Maximize => {
-                            let cmd = if unsafe { IsZoomed(self.hwnd) }.as_bool() {
-                                SW_RESTORE
-                            } else {
-                                SW_MAXIMIZE
-                            };
-                            let _ = unsafe { ShowWindow(self.hwnd, cmd) };
-                        }
-                        WinCaptionButton::Close => {
-                            let _ = unsafe { PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
-                        }
-                    }
-                    return;
-                }
-                if self.active().settings_button_hit_test([f64::from(x), f64::from(y)]) {
-                    self.open_settings_window();
-                    return;
-                }
-                if let Some(hit) = self.active().win_tab_hit_test([f64::from(x), f64::from(y)]) {
-                    match hit {
-                        WinTabHit::Tab(idx) => {
-                            let dbl_secs = f64::from(unsafe { GetDoubleClickTime() }) / 1000.0;
-                            let is_double = self.last_tab_click_idx == Some(idx)
-                                && (now - self.last_tab_click_time) <= dbl_secs
-                                && (x - self.last_tab_click_pos.0).abs() <= 4
-                                && (y - self.last_tab_click_pos.1).abs() <= 4;
-                            if is_double {
-                                self.last_tab_click_idx = None;
-                                self.switch_to_tab(idx, now);
-                                self.open_tab_rename(idx, now);
-                                return;
-                            }
-                            self.last_tab_click_time = now;
-                            self.last_tab_click_pos = (x, y);
-                            self.last_tab_click_idx = Some(idx);
-                            self.switch_to_tab(idx, now);
-                            if self.tabs.len() > 1
-                                && let Some(rect) = self.active().win_tab_rect(idx)
-                            {
-                                self.tab_drag = Some(WinTabDragState {
-                                    tab_idx: idx,
-                                    start_x: f64::from(x),
-                                    grab_offset_x: f64::from(x) - rect[0],
-                                    dragging: false,
-                                });
-                                unsafe { SetCapture(self.hwnd) };
-                            }
-                        }
-                        WinTabHit::Close(idx) => self.request_close(PendingWinClose::Tab(idx), now),
-                        WinTabHit::NewTab => {
-                            self.plus_press_start = Some(now);
-                            self.plus_menu_opened = false;
-                            unsafe { SetCapture(self.hwnd) };
-                            unsafe { SetTimer(Some(self.hwnd), PLUS_HOLD_TIMER_ID, PLUS_LONG_PRESS_MS, None) };
-                            self.active_mut().set_win_plus_press(Some(now), now);
-                        }
-                    }
-                    return;
-                }
                 let ctrl_down = unsafe {
                     windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(i32::from(VK_CONTROL.0))
                         < 0
@@ -1750,7 +2144,7 @@ impl WindowState {
                 if let Some(cell) = cell {
                     unsafe { SetCapture(self.hwnd) };
                     self.selecting = true;
-                    self.autoscroll_pos = Some([f64::from(x), f64::from(y)]);
+                    self.autoscroll_pos = Some([lx, ly]);
                     match self.click_count {
                         2 => {
                             let _ = self.active_mut().select_word(cell, now);
@@ -1763,19 +2157,6 @@ impl WindowState {
                 } else {
                     self.active_mut().clear_selection(now);
                 }
-            } else if self.tab_drag.is_some() {
-                self.cancel_tab_drag(now, true);
-                return;
-            } else if self.plus_press_start.is_some() {
-                let on_plus = self.active().win_tab_hit_test([f64::from(x), f64::from(y)])
-                    == Some(WinTabHit::NewTab);
-                let already_opened = self.plus_menu_opened;
-                self.cancel_plus_press(now);
-                self.plus_menu_opened = false;
-                if !already_opened && on_plus {
-                    self.new_tab(now);
-                }
-                return;
             } else if self.selecting {
                 self.selecting = false;
                 self.autoscroll_pos = None;
@@ -1784,37 +2165,7 @@ impl WindowState {
                     self.active_mut().update_selection(cell, now);
                 }
             }
-        } else if button == Button::Middle {
-            if pressed {
-                if let Some(WinTabHit::Tab(idx) | WinTabHit::Close(idx)) =
-                    self.active().win_tab_hit_test([f64::from(x), f64::from(y)])
-                {
-                    self.middle_close_tab = Some(idx);
-                    unsafe { SetCapture(self.hwnd) };
-                    return;
-                }
-            } else if let Some(idx) = self.middle_close_tab.take() {
-                let _ = unsafe { ReleaseCapture() };
-                if matches!(
-                    self.active().win_tab_hit_test([f64::from(x), f64::from(y)]),
-                    Some(WinTabHit::Tab(h) | WinTabHit::Close(h)) if h == idx
-                ) {
-                    self.request_close(PendingWinClose::Tab(idx), now);
-                }
-                return;
-            }
         } else if button == Button::Right && pressed {
-            match self.active().win_tab_hit_test([f64::from(x), f64::from(y)]) {
-                Some(WinTabHit::NewTab) => {
-                    self.show_shell_picker_menu(now);
-                    return;
-                }
-                Some(WinTabHit::Tab(idx) | WinTabHit::Close(idx)) => {
-                    self.show_tab_context_menu(idx, [f64::from(x), f64::from(y)], now);
-                    return;
-                }
-                None => {}
-            }
             self.popup_tab_index = None;
             match self.active().secondary_click_action() {
                 SecondaryClickAction::OpenNativeMenu => {
@@ -1841,49 +2192,68 @@ impl WindowState {
             }
         }
 
-        if self.active().win_confirm_open() {
+        if self.chrome.win_confirm_open() {
             self.clear_chrome_hover(now);
             self.hovered_confirm_btn = self
-                .active_mut()
+                .chrome
                 .win_confirm_pointer_move([f64::from(x), f64::from(y)], now);
             return;
         }
 
-        if self.active().win_rename_open() {
+        if self.chrome.win_rename_open() {
             self.clear_chrome_hover(now);
             self.hovered_rename_btn = self
-                .active_mut()
+                .chrome
                 .win_rename_pointer_move([f64::from(x), f64::from(y)], now);
             return;
         }
 
-        if self.active().win_switcher_open() {
+        if self.chrome.win_switcher_open() {
             self.clear_chrome_hover(now);
             self.hovered_switcher_row = self
-                .active_mut()
+                .chrome
                 .win_switcher_pointer_move([f64::from(x), f64::from(y)], now);
             return;
         }
 
-        if self.active().win_popup_open() {
+        if self.chrome.win_popup_open() {
             self.clear_chrome_hover(now);
             self.hovered_popup_item = self
-                .active_mut()
+                .chrome
                 .win_popup_pointer_move([f64::from(x), f64::from(y)], now);
             return;
         }
 
+        let prect = self.active_tab().focused_pane().rect;
+        let lx = f64::from(x) - prect[0];
+        let ly = f64::from(y) - prect[1];
+
         if self.active().overlay_kind() != OverlayKind::None {
             self.clear_chrome_hover(now);
-            self.active_mut()
-                .overlay_pointer(Some([f64::from(x), f64::from(y)]), now);
+            self.active_mut().overlay_pointer(Some([lx, ly]), now);
             return;
         }
 
         let pt = [f64::from(x), f64::from(y)];
+        if let Some(path) = self.dragging_divider.clone() {
+            if let Some(div) = self.dividers.iter().find(|d| d.path == path).cloned() {
+                let ratio = match div.axis {
+                    SplitAxis::Vertical => {
+                        (pt[0] - div.parent_rect[0]) / div.parent_rect[2].max(1.0)
+                    }
+                    SplitAxis::Horizontal => {
+                        (pt[1] - div.parent_rect[1]) / div.parent_rect[3].max(1.0)
+                    }
+                };
+                self.active_tab_mut().set_divider_ratio(&path, ratio);
+                self.relayout_active_tab(now);
+            }
+            return;
+        }
+
         if let Some(idx) = self.middle_close_tab {
             let still_inside = matches!(
-                self.active().win_tab_hit_test(pt),
+                self.chrome.win_tab_hit_test(pt),
                 Some(WinTabHit::Tab(h) | WinTabHit::Close(h)) if h == idx
             );
             if !still_inside {
@@ -1895,55 +2265,93 @@ impl WindowState {
             if !drag.dragging && (pt[0] - drag.start_x).abs() >= 6.0 * self.scale {
                 drag.dragging = true;
             }
+            if drag.dragging && self.tabs.len() > 1 {
+                let tear_margin = 36.0 * self.scale;
+                let header_h = self.chrome.win_header_height();
+                if pt[1] < -tear_margin || pt[1] > header_h + tear_margin {
+                    let grab_offset_x = drag.grab_offset_x.round() as i32;
+                    self.cancel_tab_drag(now, true);
+                    let detached = self.tabs.remove(drag.tab_idx);
+                    if self.active >= self.tabs.len() {
+                        self.active = self.tabs.len() - 1;
+                    } else if drag.tab_idx < self.active {
+                        self.active -= 1;
+                    }
+                    self.hovered_tab = None;
+                    self.chrome.set_win_tab_hover(None, now);
+                    self.relayout_active_tab(now);
+                    self.sync_title();
+                    self.sync_tabs_chrome(now);
+                    let mut screen_pt = POINT { x, y };
+                    let _ = unsafe { ClientToScreen(self.hwnd, &mut screen_pt) };
+                    let _ = super::spawn_window(
+                        Some(detached),
+                        Some((screen_pt.x - grab_offset_x, screen_pt.y - 16)),
+                        None,
+                    );
+                    return;
+                }
+            }
             if drag.dragging
-                && let Some(rect) = self.active().win_tab_rect(drag.tab_idx)
+                && self.tabs.len() > 1
+                && let Some(rect) = self.chrome.win_tab_rect(drag.tab_idx)
             {
                 let desired_x = pt[0] - drag.grab_offset_x;
                 let center_x = desired_x + rect[2] * 0.5;
-                if let Some(target_idx) = self.active().win_tab_drop_index(center_x)
+                if let Some(target_idx) = self.chrome.win_tab_drop_index(center_x)
                     && target_idx != drag.tab_idx
                 {
                     self.move_tab(drag.tab_idx, target_idx, now);
                     drag.tab_idx = target_idx;
                 }
                 let updated_x = self
-                    .active()
+                    .chrome
                     .win_tab_rect(drag.tab_idx)
                     .map_or(rect[0], |r| r[0]);
                 let dx = (pt[0] - drag.grab_offset_x) - updated_x;
-                self.active_mut().set_win_tab_drag(Some((drag.tab_idx, dx)), now);
+                self.chrome.set_win_tab_drag(Some((drag.tab_idx, dx)), now);
             }
             self.tab_drag = Some(drag);
             return;
         }
-        let over_cap = self.active().win_caption_hit_test(pt);
+        let over_cap = self.chrome.win_caption_hit_test(pt);
         if over_cap != self.hovered_caption {
             self.hovered_caption = over_cap;
-            self.active_mut().set_win_caption_hover(over_cap, now);
+            self.chrome.set_win_caption_hover(over_cap, now);
         }
 
-        let over_gear = over_cap.is_none() && self.active().settings_button_hit_test(pt);
+        let over_gear = over_cap.is_none() && self.chrome.settings_button_hit_test(pt);
         if over_gear != self.hovered_settings_button {
             self.hovered_settings_button = over_gear;
-            self.active_mut().set_settings_button_hovered(over_gear, now);
+            self.chrome.set_settings_button_hovered(over_gear, now);
         }
 
         let tab_hit = if over_cap.is_some() || over_gear {
             None
         } else {
-            self.active().win_tab_hit_test(pt)
+            self.chrome.win_tab_hit_test(pt)
         };
         if tab_hit != self.hovered_tab {
             self.hovered_tab = tab_hit;
-            self.active_mut().set_win_tab_hover(tab_hit, now);
+            self.chrome.set_win_tab_hover(tab_hit, now);
         }
         if self.plus_press_start.is_some() && tab_hit != Some(WinTabHit::NewTab) {
             self.cancel_plus_press(now);
         }
 
-        let cell = self.active().grid_cell_at(f64::from(x), f64::from(y));
+        let div_hit = if over_cap.is_none() && !over_gear && tab_hit.is_none() && !self.selecting {
+            WinTab::hit_test_divider(&self.dividers, pt, self.scale)
+        } else {
+            None
+        };
+        if div_hit != self.hovered_divider {
+            self.hovered_divider = div_hit;
+            self.sync_dividers_chrome(now);
+        }
+
+        let cell = self.active().grid_cell_at(lx, ly);
         if self.selecting {
-            self.autoscroll_pos = Some([f64::from(x), f64::from(y)]);
+            self.autoscroll_pos = Some([lx, ly]);
             if let Some(cell) = cell {
                 self.active_mut().update_selection(cell, now);
             }
@@ -1970,7 +2378,7 @@ impl WindowState {
                 kind,
                 btn,
                 cell,
-                Some((x.max(0) as u32, y.max(0) as u32)),
+                Some((lx.max(0.0) as u32, ly.max(0.0) as u32)),
                 mods,
                 now,
             );
@@ -1993,59 +2401,71 @@ impl WindowState {
         let _ = unsafe { ScreenToClient(self.hwnd, &mut pt) };
         let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as i32;
 
-        if self.active().win_confirm_open()
-            || self.active().win_rename_open()
-            || self.active().win_switcher_open()
+        if self.chrome.win_confirm_open()
+            || self.chrome.win_rename_open()
+            || self.chrome.win_switcher_open()
         {
             return;
         }
 
-        if self.active().win_popup_open() {
+        if self.chrome.win_popup_open() {
             self.hovered_popup_item = false;
-            self.active_mut().close_win_popup(now);
+            self.chrome.close_win_popup(now);
             return;
         }
 
-        if self.active().overlay_kind() != OverlayKind::None {
+        let mods = Self::win_mouse_mods(wparam);
+        let mut accum = self.wheel_accum;
+        let target_id = self
+            .active_tab()
+            .pane_at([f64::from(pt.x), f64::from(pt.y)])
+            .unwrap_or(self.active_tab().focused);
+        let Some(target) = self.active_tab_mut().pane_mut(target_id) else {
+            return;
+        };
+        let lx = f64::from(pt.x) - target.rect[0];
+        let ly = f64::from(pt.y) - target.rect[1];
+
+        if target.renderer.overlay_kind() != OverlayKind::None {
             let lines = f64::from(delta) / f64::from(WHEEL_DELTA) * 3.0;
-            self.active_mut().overlay_scroll(lines, now);
+            target.renderer.overlay_scroll(lines, now);
             return;
         }
 
-        if let Some(cell) = self
-            .active()
-            .grid_cell_at(f64::from(pt.x), f64::from(pt.y))
-            && self.active().mouse_tracking_active()
+        if let Some(cell) = target.renderer.grid_cell_at(lx, ly)
+            && target.renderer.mouse_tracking_active()
         {
-            self.wheel_accum += delta;
-            let mods = Self::win_mouse_mods(wparam);
-            while self.wheel_accum.abs() >= WHEEL_DELTA as i32 {
-                let button = if self.wheel_accum > 0 {
-                    self.wheel_accum -= WHEEL_DELTA as i32;
+            accum += delta;
+            let px = Some((lx.max(0.0) as u32, ly.max(0.0) as u32));
+            while accum.abs() >= WHEEL_DELTA as i32 {
+                let button = if accum > 0 {
+                    accum -= WHEEL_DELTA as i32;
                     Button::WheelUp
                 } else {
-                    self.wheel_accum += WHEEL_DELTA as i32;
+                    accum += WHEEL_DELTA as i32;
                     Button::WheelDown
                 };
-                self.active_mut().report_mouse(
+                target.renderer.report_mouse(
                     MouseEvent::Press,
                     button,
                     cell,
-                    Some((pt.x.max(0) as u32, pt.y.max(0) as u32)),
+                    px,
                     mods,
                     now,
                 );
             }
+            self.wheel_accum = accum;
             return;
         }
 
         let lines = f64::from(delta) / f64::from(WHEEL_DELTA) * 3.0;
-        if self.active().alternate_scroll_active() {
+        if target.renderer.alternate_scroll_active() {
             let steps = lines.abs().round().max(1.0) as usize;
-            let _ = self.active_mut().alternate_scroll(delta > 0, steps, now);
+            let _ = target.renderer.alternate_scroll(delta > 0, steps, now);
             return;
         }
-        self.active_mut()
+        target
+            .renderer
             .scroll_input(lines, now, false, false, false, now);
     }
 
@@ -2060,9 +2480,9 @@ impl WindowState {
         let mods = current_modifiers();
         self.suppress_next_char = false;
 
-        if self.active().win_confirm_open() {
+        if self.chrome.win_confirm_open() {
             self.suppress_next_char = true;
-            if let Some(res) = self.active_mut().win_confirm_key(vk, now) {
+            if let Some(res) = self.chrome.win_confirm_key(vk, now) {
                 match res {
                     WinConfirmResult::Confirm => self.execute_pending_close(now),
                     WinConfirmResult::Cancel => {
@@ -2074,8 +2494,8 @@ impl WindowState {
             return true;
         }
 
-        if self.active().win_rename_open() {
-            let res = self.active_mut().win_rename_key(vk, mods.control, now);
+        if self.chrome.win_rename_open() {
+            let res = self.chrome.win_rename_key(vk, mods.control, now);
             if res.is_some() || mods.control {
                 self.suppress_next_char = true;
             }
@@ -2091,14 +2511,14 @@ impl WindowState {
             return true;
         }
 
-        if self.active().win_switcher_open() {
+        if self.chrome.win_switcher_open() {
             if matches!(keys::match_shortcut(vk, mods), Some(AppShortcut::ShowAllTabs)) {
                 self.hovered_switcher_row = false;
-                self.active_mut().close_win_switcher(now);
+                self.chrome.close_win_switcher(now);
                 self.suppress_next_char = true;
                 return true;
             }
-            let res = self.active_mut().win_switcher_key(vk, now);
+            let res = self.chrome.win_switcher_key(vk, now);
             if res.is_some() || mods.control {
                 self.suppress_next_char = true;
             }
@@ -2115,18 +2535,18 @@ impl WindowState {
             return true;
         }
 
-        if self.active().win_popup_open() {
-            if let Some(action) = self.active_mut().win_popup_key(vk, now) {
-                self.suppress_next_char = true;
-                if let Some(id) = action {
-                    self.hovered_popup_item = false;
-                    self.handle_popup_command(id, now);
-                }
-                if !self.active().win_popup_open() {
-                    self.hovered_popup_item = false;
-                }
-                return true;
+        if self.chrome.win_popup_open()
+            && let Some(action) = self.chrome.win_popup_key(vk, now)
+        {
+            self.suppress_next_char = true;
+            if let Some(id) = action {
+                self.hovered_popup_item = false;
+                self.handle_popup_command(id, now);
             }
+            if !self.chrome.win_popup_open() {
+                self.hovered_popup_item = false;
+            }
+            return true;
         }
 
         if let Some(shortcut) = keys::match_shortcut(vk, mods) {
@@ -2202,15 +2622,15 @@ impl WindowState {
         };
 
         let now = current_time();
-        if self.active().win_confirm_open() || self.active().win_popup_open() {
+        if self.chrome.win_confirm_open() || self.chrome.win_popup_open() {
             return;
         }
-        if self.active().win_rename_open() {
-            self.active_mut().win_rename_char(ch, now);
+        if self.chrome.win_rename_open() {
+            self.chrome.win_rename_char(ch, now);
             return;
         }
-        if self.active().win_switcher_open() {
-            self.active_mut().win_switcher_char(ch, now);
+        if self.chrome.win_switcher_open() {
+            self.chrome.win_switcher_char(ch, now);
             return;
         }
         if self.active().overlay_has_focus() {
@@ -2303,11 +2723,14 @@ impl WindowState {
                     self.hovered_caption = None;
                     self.pressed_caption = None;
                 }
+                self.chrome.set_win_window_active(active, now);
+                if !active {
+                    self.chrome.set_win_caption_hover(None, now);
+                    self.chrome.set_win_caption_pressed(None, now);
+                }
                 for tab in &mut self.tabs {
-                    tab.set_win_window_active(active, now);
-                    if !active {
-                        tab.set_win_caption_hover(None, now);
-                        tab.set_win_caption_pressed(None, now);
+                    for pane in &mut tab.panes {
+                        pane.renderer.set_win_window_active(active, now);
                     }
                 }
                 None
@@ -2382,18 +2805,18 @@ impl WindowState {
                 let mut pt = POINT { x: sx, y: sy };
                 let _ = unsafe { ScreenToClient(self.hwnd, &mut pt) };
                 let zoomed = unsafe { IsZoomed(self.hwnd) }.as_bool();
-                let header_h = self.active().win_header_height();
+                let header_h = self.chrome.win_header_height();
                 if pt.y >= 0 && f64::from(pt.y) < header_h {
                     let c_pt = [f64::from(pt.x), f64::from(pt.y)];
-                    if self.active().win_confirm_open()
-                        || self.active().win_rename_open()
-                        || self.active().win_switcher_open()
-                        || self.active().win_popup_open()
+                    if self.chrome.win_confirm_open()
+                        || self.chrome.win_rename_open()
+                        || self.chrome.win_switcher_open()
+                        || self.chrome.win_popup_open()
                         || self.active().overlay_kind() != OverlayKind::None
                     {
                         return Some(LRESULT(HTCLIENT as isize));
                     }
-                    if let Some(cap) = self.active().win_caption_hit_test(c_pt) {
+                    if let Some(cap) = self.chrome.win_caption_hit_test(c_pt) {
                         let code = match cap {
                             WinCaptionButton::Minimize => HTMINBUTTON,
                             WinCaptionButton::Maximize => HTMAXBUTTON,
@@ -2414,8 +2837,8 @@ impl WindowState {
                             return Some(LRESULT(code as isize));
                         }
                     }
-                    if self.active().settings_button_hit_test(c_pt)
-                        || self.active().win_tab_hit_test(c_pt).is_some()
+                    if self.chrome.settings_button_hit_test(c_pt)
+                        || self.chrome.win_tab_hit_test(c_pt).is_some()
                     {
                         return Some(LRESULT(HTCLIENT as isize));
                     }
@@ -2428,15 +2851,15 @@ impl WindowState {
                 if let Some(cap) = Self::caption_from_ht(wparam.0) {
                     if self.hovered_settings_button {
                         self.hovered_settings_button = false;
-                        self.active_mut().set_settings_button_hovered(false, now);
+                        self.chrome.set_settings_button_hovered(false, now);
                     }
                     if self.hovered_tab.is_some() {
                         self.hovered_tab = None;
-                        self.active_mut().set_win_tab_hover(None, now);
+                        self.chrome.set_win_tab_hover(None, now);
                     }
                     if self.hovered_caption != Some(cap) {
                         self.hovered_caption = Some(cap);
-                        self.active_mut().set_win_caption_hover(Some(cap), now);
+                        self.chrome.set_win_caption_hover(Some(cap), now);
                     }
                     if !self.tracking_nc_mouse {
                         let mut tme = TRACKMOUSEEVENT {
@@ -2453,7 +2876,7 @@ impl WindowState {
                 }
                 if self.hovered_caption.is_some() {
                     self.hovered_caption = None;
-                    self.active_mut().set_win_caption_hover(None, now);
+                    self.chrome.set_win_caption_hover(None, now);
                 }
                 None
             }
@@ -2462,11 +2885,11 @@ impl WindowState {
                 let now = current_time();
                 if self.hovered_caption.is_some() {
                     self.hovered_caption = None;
-                    self.active_mut().set_win_caption_hover(None, now);
+                    self.chrome.set_win_caption_hover(None, now);
                 }
                 if self.pressed_caption.is_some() {
                     self.pressed_caption = None;
-                    self.active_mut().set_win_caption_pressed(None, now);
+                    self.chrome.set_win_caption_pressed(None, now);
                 }
                 Some(LRESULT(0))
             }
@@ -2474,7 +2897,7 @@ impl WindowState {
                 let now = current_time();
                 if let Some(cap) = Self::caption_from_ht(wparam.0) {
                     self.pressed_caption = Some(cap);
-                    self.active_mut().set_win_caption_pressed(Some(cap), now);
+                    self.chrome.set_win_caption_pressed(Some(cap), now);
                     return Some(LRESULT(0));
                 }
                 None
@@ -2483,7 +2906,7 @@ impl WindowState {
                 let now = current_time();
                 if let Some(cap) = Self::caption_from_ht(wparam.0) {
                     let fire = self.pressed_caption.take() == Some(cap);
-                    self.active_mut().set_win_caption_pressed(None, now);
+                    self.chrome.set_win_caption_pressed(None, now);
                     if fire {
                         match cap {
                             WinCaptionButton::Minimize => {
@@ -2521,7 +2944,7 @@ impl WindowState {
                     return Some(LRESULT(0));
                 }
                 if self.pressed_caption.take().is_some() {
-                    self.active_mut().set_win_caption_pressed(None, now);
+                    self.chrome.set_win_caption_pressed(None, now);
                 }
                 None
             }
@@ -2538,14 +2961,18 @@ impl WindowState {
                 if wparam.0 != 1 {
                     let now = current_time();
                     let maximized = unsafe { IsZoomed(self.hwnd) }.as_bool();
+                    self.chrome.set_win_maximized(maximized, now);
                     for tab in &mut self.tabs {
-                        tab.set_win_maximized(maximized, now);
+                        for pane in &mut tab.panes {
+                            pane.renderer.set_win_maximized(maximized, now);
+                        }
                     }
                     self.hovered_popup_item = false;
-                    self.active_mut().close_win_popup(now);
+                    self.chrome.close_win_popup(now);
                     let w = (lparam.0 & 0xFFFF) as u32;
                     let h = ((lparam.0 >> 16) & 0xFFFF) as u32;
                     self.resize_all(w, h);
+                    self.chrome.pacer.wake_once(now);
                     self.active_mut().pacer.wake_once(now);
                 }
                 Some(LRESULT(0))
@@ -2581,11 +3008,12 @@ impl WindowState {
                 if !focused {
                     self.cancel_plus_press(now);
                     self.cancel_tab_drag(now, true);
+                    self.dragging_divider = None;
                     self.middle_close_tab = None;
                     self.pressed_caption = None;
-                    self.active_mut().set_win_caption_pressed(None, now);
+                    self.chrome.set_win_caption_pressed(None, now);
                     self.hovered_popup_item = false;
-                    self.active_mut().close_win_popup(now);
+                    self.chrome.close_win_popup(now);
                 }
                 self.active_mut().report_focus(focused, now);
                 self.active_mut().pacer.wake_once(now);
@@ -2689,18 +3117,7 @@ impl WindowState {
             WM_MOUSELEAVE_MSG => {
                 self.tracking_mouse = false;
                 let now = current_time();
-                if self.hovered_caption.is_some() {
-                    self.hovered_caption = None;
-                    self.active_mut().set_win_caption_hover(None, now);
-                }
-                if self.hovered_settings_button {
-                    self.hovered_settings_button = false;
-                    self.active_mut().set_settings_button_hovered(false, now);
-                }
-                if self.hovered_tab.is_some() {
-                    self.hovered_tab = None;
-                    self.active_mut().set_win_tab_hover(None, now);
-                }
+                self.clear_chrome_hover(now);
                 Some(LRESULT(0))
             }
             WM_MOUSEWHEEL => {
@@ -2714,33 +3131,46 @@ impl WindowState {
                 self.middle_close_tab = None;
                 self.cancel_tab_drag(now, false);
                 self.cancel_plus_press(now);
+                if self.dragging_divider.take().is_some() {
+                    self.sync_dividers_chrome(now);
+                }
                 Some(LRESULT(0))
             }
             WM_SETCURSOR => {
                 if (lparam.0 as u32 & 0xFFFF) == 1 {
-                    let cursor_id = if self.active().win_confirm_open() {
+                    let divider_axis = self
+                        .dragging_divider
+                        .as_ref()
+                        .and_then(|p| self.dividers.iter().find(|d| &d.path == p).map(|d| d.axis))
+                        .or_else(|| self.hovered_divider.and_then(|i| self.dividers.get(i).map(|d| d.axis)));
+                    let cursor_id = if self.chrome.win_confirm_open() {
                         if self.hovered_confirm_btn {
                             IDC_HAND
                         } else {
                             IDC_ARROW
                         }
-                    } else if self.active().win_rename_open() {
+                    } else if self.chrome.win_rename_open() {
                         if self.hovered_rename_btn {
                             IDC_HAND
                         } else {
                             IDC_ARROW
                         }
-                    } else if self.active().win_switcher_open() {
+                    } else if self.chrome.win_switcher_open() {
                         if self.hovered_switcher_row {
                             IDC_HAND
                         } else {
                             IDC_ARROW
                         }
-                    } else if self.active().win_popup_open() {
+                    } else if self.chrome.win_popup_open() {
                         if self.hovered_popup_item {
                             IDC_HAND
                         } else {
                             IDC_ARROW
+                        }
+                    } else if let Some(axis) = divider_axis {
+                        match axis {
+                            SplitAxis::Vertical => IDC_SIZEWE,
+                            SplitAxis::Horizontal => IDC_SIZENS,
                         }
                     } else if self.hovered_caption.is_some() {
                         IDC_ARROW
@@ -2767,10 +3197,13 @@ impl WindowState {
             WM_ENTERSIZEMOVE => {
                 let now = current_time();
                 self.hovered_popup_item = false;
-                self.active_mut().close_win_popup(now);
+                self.chrome.close_win_popup(now);
                 self.in_size_move = true;
+                self.chrome.set_live_resizing(true);
                 for tab in &mut self.tabs {
-                    tab.set_live_resizing(true);
+                    for pane in &mut tab.panes {
+                        pane.renderer.set_live_resizing(true);
+                    }
                 }
                 unsafe { SetTimer(Some(self.hwnd), SIZEMOVE_TIMER_ID, 16, None) };
                 Some(LRESULT(0))
@@ -2778,10 +3211,14 @@ impl WindowState {
             WM_EXITSIZEMOVE => {
                 self.in_size_move = false;
                 let _ = unsafe { KillTimer(Some(self.hwnd), SIZEMOVE_TIMER_ID) };
+                self.chrome.set_live_resizing(false);
                 for tab in &mut self.tabs {
-                    tab.set_live_resizing(false);
+                    for pane in &mut tab.panes {
+                        pane.renderer.set_live_resizing(false);
+                    }
                 }
                 save_window_placement(self.hwnd);
+                self.chrome.pacer.wake_once(current_time());
                 self.active_mut().pacer.wake_once(current_time());
                 Some(LRESULT(0))
             }
@@ -2812,7 +3249,7 @@ impl WindowState {
             }
             WM_TIMER => {
                 if wparam.0 == SIZEMOVE_TIMER_ID {
-                    let _ = self.tick();
+                    let _ = self.tick(true);
                     Some(LRESULT(0))
                 } else if wparam.0 == PLUS_HOLD_TIMER_ID {
                     let now = current_time();
@@ -2834,15 +3271,20 @@ impl WindowState {
             }
             WM_APP_SETTINGS_CHANGED => {
                 let now = current_time();
+                self.chrome.adopt_all_settings();
+                self.chrome.pacer.wake_once(now);
                 for tab in &mut self.tabs {
-                    tab.adopt_all_settings();
-                    tab.pacer.wake_once(now);
+                    for pane in &mut tab.panes {
+                        pane.renderer.adopt_all_settings();
+                        pane.renderer.pacer.wake_once(now);
+                    }
                 }
                 apply_window_appearance(
                     self.hwnd,
-                    self.active().window_opacity(),
-                    self.active().transparent_bars(),
+                    self.chrome.window_opacity(),
+                    self.chrome.transparent_bars(),
                 );
+                self.relayout_active_tab(now);
                 self.sync_title();
                 self.sync_tabs_chrome(now);
                 Some(LRESULT(0))
@@ -2853,14 +3295,16 @@ impl WindowState {
                 Some(LRESULT(0))
             }
             WM_DESTROY => {
-                super::settings_window::close_if_open();
                 if self.plus_press_start.is_some() {
                     let _ = unsafe { KillTimer(Some(self.hwnd), PLUS_HOLD_TIMER_ID) };
                 }
                 if self.in_size_move {
                     let _ = unsafe { KillTimer(Some(self.hwnd), SIZEMOVE_TIMER_ID) };
                 }
-                unsafe { PostQuitMessage(0) };
+                if super::unregister_window(self.hwnd) == 0 {
+                    super::settings_window::close_if_open();
+                    unsafe { PostQuitMessage(0) };
+                }
                 Some(LRESULT(0))
             }
             _ => None,
@@ -2901,17 +3345,31 @@ pub fn create_main_window(
     hinstance: windows::Win32::Foundation::HMODULE,
     class_name: PCWSTR,
     ctx: Rc<GpuContext>,
+    initial_tab: Option<WinTab>,
+    pos: Option<(i32, i32)>,
+    shell: Option<&str>,
 ) -> Result<(HWND, bool), String> {
-    let placement = load_window_placement();
-    let (init_x, init_y, init_w, init_h, maximized) = match placement {
-        Some(p) => (p.x, p.y, p.w, p.h, p.maximized),
-        None => (
+    let (init_x, init_y, init_w, init_h, maximized) = if let Some((px, py)) = pos {
+        (px, py, 1160, 760, false)
+    } else if initial_tab.is_some() {
+        (
             windows::Win32::UI::WindowsAndMessaging::CW_USEDEFAULT,
             windows::Win32::UI::WindowsAndMessaging::CW_USEDEFAULT,
             1160,
             760,
             false,
-        ),
+        )
+    } else {
+        match load_window_placement() {
+            Some(p) => (p.x, p.y, p.w, p.h, p.maximized),
+            None => (
+                windows::Win32::UI::WindowsAndMessaging::CW_USEDEFAULT,
+                windows::Win32::UI::WindowsAndMessaging::CW_USEDEFAULT,
+                1160,
+                760,
+                false,
+            ),
+        }
     };
     let title = HSTRING::from("Metalterm");
     let hwnd = unsafe {
@@ -2934,11 +3392,15 @@ pub fn create_main_window(
     }
     .map_err(|e| format!("CreateWindowExW: {e}"))?;
 
-    let state = match WindowState::new(hwnd, ctx) {
+    let state = match WindowState::new(hwnd, ctx, initial_tab, shell) {
         Ok(mut state) => {
             if maximized {
+                let now = current_time();
+                state.chrome.set_win_maximized(true, now);
                 for tab in &mut state.tabs {
-                    tab.set_win_maximized(true, current_time());
+                    for pane in &mut tab.panes {
+                        pane.renderer.set_win_maximized(true, now);
+                    }
                 }
             }
             state
@@ -2956,12 +3418,12 @@ pub fn create_main_window(
     Ok((hwnd, maximized))
 }
 
-pub fn tick_hwnd(hwnd: HWND) -> (Cadence, bool) {
+pub fn tick_hwnd(hwnd: HWND, vsync: bool) -> (Cadence, bool) {
     let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut WindowState;
     if ptr.is_null() {
         return (Cadence::Idle, false);
     }
     let state = unsafe { &mut *ptr };
-    let presented = state.tick();
+    let presented = state.tick(vsync);
     (state.cadence(current_time()), presented)
 }

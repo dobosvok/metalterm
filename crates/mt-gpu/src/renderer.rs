@@ -417,6 +417,16 @@ struct WinConfirmDialog {
     hovered: Option<WinConfirmResult>,
 }
 
+/// Split-pane divider geometry and interaction state drawn in the Windows chrome pass.
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WinSplitDivider {
+    pub rect: [f64; 4],
+    pub vertical: bool,
+    pub hovered: bool,
+    pub active: bool,
+}
+
 /// Outcome returned by the Windows GPU tab-switcher overlay (`ShowAllTabs`).
 #[cfg(windows)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2283,6 +2293,10 @@ pub struct Renderer {
     win_tab_drag: Option<(usize, f64)>,
     #[cfg(windows)]
     win_maximized: bool,
+    #[cfg(windows)]
+    win_chrome_only: bool,
+    #[cfg(windows)]
+    win_split_dividers: Vec<WinSplitDivider>,
 }
 
 /// Whether a bring-up flag already owns this setting, in which case the file does not.

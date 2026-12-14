@@ -13,6 +13,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_SPACE, VK_SUBTRACT, VK_TAB, VK_UP,
 };
 
+use super::panes::NavDirection;
 use crate::keys::{self, KeyboardContext, KeyboardProtocol, Modifiers, vk as mac_vk};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,10 +27,17 @@ pub enum AppShortcut {
     ZoomOut,
     ZoomReset,
     NewTab,
+    NewWindow,
     CloseTab,
     NextTab,
     PrevTab,
     ShowAllTabs,
+    SplitRight,
+    SplitDown,
+    TogglePaneZoom,
+    FocusPane(NavDirection),
+    NextPane,
+    PrevPane,
     SelectTab(usize),
     ClearScreen,
     ToggleInputDock,
@@ -91,20 +99,51 @@ pub fn overlay_mods(mods: Modifiers) -> mt_gpu::Mods {
 }
 
 pub fn match_shortcut(vk: u16, mods: Modifiers) -> Option<AppShortcut> {
-    if !mods.control || mods.option || mods.command {
+    if mods.command {
+        return None;
+    }
+    if !mods.control && mods.option && !mods.shift {
+        return match vk {
+            x if x == VK_LEFT.0 => Some(AppShortcut::FocusPane(NavDirection::Left)),
+            x if x == VK_RIGHT.0 => Some(AppShortcut::FocusPane(NavDirection::Right)),
+            x if x == VK_UP.0 => Some(AppShortcut::FocusPane(NavDirection::Up)),
+            x if x == VK_DOWN.0 => Some(AppShortcut::FocusPane(NavDirection::Down)),
+            _ => None,
+        };
+    }
+    if !mods.control && mods.option && mods.shift {
+        return match vk {
+            0x44 => Some(AppShortcut::SplitRight),
+            x if x == VK_OEM_PLUS.0 || x == VK_ADD.0 => Some(AppShortcut::SplitRight),
+            x if x == VK_OEM_MINUS.0 || x == VK_SUBTRACT.0 => Some(AppShortcut::SplitDown),
+            _ => None,
+        };
+    }
+    if mods.control && mods.option && !mods.shift {
+        return match vk {
+            x if x == VK_OEM_6.0 => Some(AppShortcut::NextPane),
+            x if x == VK_OEM_4.0 => Some(AppShortcut::PrevPane),
+            _ => None,
+        };
+    }
+    if !mods.control || mods.option {
         return None;
     }
     if mods.shift {
         return match vk {
             0x41 => Some(AppShortcut::ShowAllTabs),   // A
             0x43 => Some(AppShortcut::Copy),        // C
-            0x56 => Some(AppShortcut::Paste),       // V
-            0x50 => Some(AppShortcut::Palette),     // P
+            0x44 => Some(AppShortcut::SplitRight),  // D
+            0x45 => Some(AppShortcut::SplitDown),   // E
             0x46 => Some(AppShortcut::Find),        // F
-            0x54 => Some(AppShortcut::NewTab),      // T
-            0x57 => Some(AppShortcut::CloseTab),      // W
-            0x4B => Some(AppShortcut::ClearScreen),   // K
             0x49 => Some(AppShortcut::ToggleInputDock), // I
+            0x4B => Some(AppShortcut::ClearScreen), // K
+            0x4E => Some(AppShortcut::NewWindow),   // N
+            0x50 => Some(AppShortcut::Palette),     // P
+            0x54 => Some(AppShortcut::NewTab),      // T
+            0x56 => Some(AppShortcut::Paste),       // V
+            0x57 => Some(AppShortcut::CloseTab),    // W
+            x if x == VK_RETURN.0 => Some(AppShortcut::TogglePaneZoom),
             x if x == VK_TAB.0 => Some(AppShortcut::PrevTab),
             x if x == VK_OEM_PLUS.0 || x == VK_ADD.0 => Some(AppShortcut::ZoomIn),
             _ => None,

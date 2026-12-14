@@ -47,8 +47,8 @@ pub use renderer::InitialSessionSpawnGate;
 pub use renderer::set_main_thread_dispatcher;
 #[cfg(windows)]
 pub use renderer::{
-    WinCaptionButton, WinConfirmResult, WinPopupItem, WinRenameResult, WinSwitcherResult,
-    WinTabHit, WinTabItem,
+    WinCaptionButton, WinConfirmResult, WinPopupItem, WinRenameResult, WinSplitDivider,
+    WinSwitcherResult, WinTabHit, WinTabItem,
 };
 pub use renderer::{
     HeaderInsets, PendingSession, Present, PromptClickCandidate, Renderer, RendererError,

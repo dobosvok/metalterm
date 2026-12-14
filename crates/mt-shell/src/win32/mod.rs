@@ -1,8 +1,11 @@
 //! Windows Win32 shell backend (`HWND`, DXGI flip-model swap chain, IMM32, clipboard,
 //! and adaptive message loop).
 
+use std::cell::RefCell;
+
 pub mod clipboard;
 pub mod keys;
+pub mod panes;
 pub mod settings_window;
 pub mod swapchain;
 pub mod window;
@@ -33,7 +36,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     MWMO_INPUTAVAILABLE, MessageBoxW, MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW,
     PostMessageW, QS_ALLINPUT, RegisterClassExW, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON,
     SW_SHOW, SW_SHOWMAXIMIZED, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SetWindowPos, ShowWindow, TranslateMessage, WM_QUIT, WNDCLASSEXW,
+    SWP_NOZORDER, SetForegroundWindow, SetWindowPos, ShowWindow, TranslateMessage, WM_QUIT,
+    WNDCLASSEXW,
 };
 use windows_core::{BOOL, HSTRING, PCWSTR};
 
@@ -41,6 +45,134 @@ static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
 static WAKE_PENDING: AtomicBool = AtomicBool::new(false);
 static PENDING_CALLBACKS: OnceLock<Mutex<VecDeque<Box<dyn FnOnce() + Send + 'static>>>> =
     OnceLock::new();
+
+struct AppRuntime {
+    hinstance: HMODULE,
+    class_name: HSTRING,
+    ctx: Rc<GpuContext>,
+    windows: Vec<HWND>,
+}
+
+thread_local! {
+    static APP_RUNTIME: RefCell<Option<AppRuntime>> = const { RefCell::new(None) };
+}
+
+fn configure_window_frame(hwnd: HWND) {
+    let dark: BOOL = true.into();
+    let corner_round: u32 = 2; // DWMWCP_ROUND
+    let margins = MARGINS {
+        cxLeftWidth: 0,
+        cxRightWidth: 0,
+        cyTopHeight: 1,
+        cyBottomHeight: 0,
+    };
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            (&dark as *const BOOL).cast(),
+            size_of::<BOOL>() as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            (&corner_round as *const u32).cast(),
+            size_of::<u32>() as u32,
+        );
+        let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            0,
+            0,
+            0,
+            0,
+            SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
+}
+
+fn spawn_window_result(
+    initial_tab: Option<panes::WinTab>,
+    pos: Option<(i32, i32)>,
+    shell: Option<&str>,
+) -> Result<HWND, String> {
+    let (hinstance, class_name, ctx) = APP_RUNTIME.with(|slot| {
+        let borrow = slot.borrow();
+        let rt = borrow
+            .as_ref()
+            .ok_or_else(|| "Windows runtime not initialized".to_owned())?;
+        Ok::<_, String>((rt.hinstance, rt.class_name.clone(), Rc::clone(&rt.ctx)))
+    })?;
+
+    let (hwnd, maximized) = window::create_main_window(
+        hinstance,
+        PCWSTR(class_name.as_ptr()),
+        ctx,
+        initial_tab,
+        pos,
+        shell,
+    )?;
+
+    APP_RUNTIME.with(|slot| {
+        if let Some(rt) = slot.borrow_mut().as_mut() {
+            rt.windows.push(hwnd);
+        }
+    });
+    if MAIN_HWND.load(Ordering::Acquire) == 0 {
+        MAIN_HWND.store(hwnd.0 as isize, Ordering::Release);
+    }
+    drain_main_callbacks();
+
+    configure_window_frame(hwnd);
+    let _ = window::tick_hwnd(hwnd, true);
+    unsafe {
+        let _ = ValidateRect(Some(hwnd), None);
+        let _ = ShowWindow(hwnd, if maximized { SW_SHOWMAXIMIZED } else { SW_SHOW });
+        let _ = SetForegroundWindow(hwnd);
+    }
+    Ok(hwnd)
+}
+
+pub(crate) fn spawn_window(
+    initial_tab: Option<panes::WinTab>,
+    pos: Option<(i32, i32)>,
+    shell: Option<&str>,
+) -> Option<HWND> {
+    match spawn_window_result(initial_tab, pos, shell) {
+        Ok(hwnd) => Some(hwnd),
+        Err(err) => {
+            eprintln!("metalterm: spawn_window failed: {err}");
+            None
+        }
+    }
+}
+
+pub(crate) fn unregister_window(hwnd: HWND) -> usize {
+    let (remaining, next_main) = APP_RUNTIME.with(|slot| {
+        let mut borrow = slot.borrow_mut();
+        if let Some(rt) = borrow.as_mut() {
+            rt.windows.retain(|&w| w != hwnd);
+            let next = rt.windows.first().map_or(0, |w| w.0 as isize);
+            (rt.windows.len(), next)
+        } else {
+            (0, 0)
+        }
+    });
+    MAIN_HWND.store(next_main, Ordering::Release);
+    remaining
+}
+
+pub(crate) fn broadcast_settings_changed() {
+    let windows: Vec<HWND> = APP_RUNTIME.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .map_or_else(Vec::new, |rt| rt.windows.clone())
+    });
+    for hwnd in windows {
+        let _ = unsafe { PostMessageW(Some(hwnd), window::WM_APP_SETTINGS_CHANGED, WPARAM(0), LPARAM(0)) };
+    }
+}
 
 pub(crate) fn wake_main_loop() {
     if WAKE_PENDING
@@ -222,60 +354,20 @@ pub fn run() {
         return;
     }
 
-    let (hwnd, maximized) = match window::create_main_window(
-        hinstance,
-        PCWSTR(class_name.as_ptr()),
-        Rc::clone(&ctx),
-    ) {
-        Ok(res) => res,
-        Err(err) => {
-            show_fatal("Metalterm — Window Creation Error", &err);
-            unsafe { CoUninitialize() };
-            return;
-        }
-    };
+    APP_RUNTIME.with(|slot| {
+        *slot.borrow_mut() = Some(AppRuntime {
+            hinstance,
+            class_name,
+            ctx,
+            windows: Vec::new(),
+        });
+    });
 
-    MAIN_HWND.store(hwnd.0 as isize, Ordering::Release);
-    // Re-trigger any pending initial-spawn callback that queued before HWND was stored.
-    drain_main_callbacks();
-
-    let dark: BOOL = true.into();
-    let corner_round: u32 = 2; // DWMWCP_ROUND
-    let margins = MARGINS {
-        cxLeftWidth: 0,
-        cxRightWidth: 0,
-        cyTopHeight: 1,
-        cyBottomHeight: 0,
-    };
-    unsafe {
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_USE_IMMERSIVE_DARK_MODE,
-            (&dark as *const BOOL).cast(),
-            size_of::<BOOL>() as u32,
-        );
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_WINDOW_CORNER_PREFERENCE,
-            (&corner_round as *const u32).cast(),
-            size_of::<u32>() as u32,
-        );
-        let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
-        let _ = SetWindowPos(
-            hwnd,
-            None,
-            0,
-            0,
-            0,
-            0,
-            SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-        );
-    }
-
-    let _ = window::tick_hwnd(hwnd);
-    unsafe {
-        let _ = ValidateRect(Some(hwnd), None);
-        let _ = ShowWindow(hwnd, if maximized { SW_SHOWMAXIMIZED } else { SW_SHOW });
+    if let Err(err) = spawn_window_result(None, None, None) {
+        APP_RUNTIME.with(|slot| *slot.borrow_mut() = None);
+        show_fatal("Metalterm — Window Creation Error", &err);
+        unsafe { CoUninitialize() };
+        return;
     }
 
     let frame_interval = display_frame_interval();
@@ -296,13 +388,24 @@ pub fn run() {
         clear_wake_pending();
         let now = current_time();
         let timeout = if now >= next_present_at {
-            let (cadence, main_presented) = window::tick_hwnd(hwnd);
-            let settings_presented = settings_window::tick_if_dirty(!main_presented);
-            if main_presented || settings_presented {
+            let hwnds: Vec<HWND> = APP_RUNTIME.with(|slot| {
+                slot.borrow()
+                    .as_ref()
+                    .map_or_else(Vec::new, |rt| rt.windows.clone())
+            });
+            let mut any_presented = false;
+            let mut any_active = false;
+            for w in hwnds {
+                let (cadence, presented) = window::tick_hwnd(w, !any_presented);
+                any_presented |= presented;
+                any_active |= cadence == Cadence::Active;
+            }
+            let settings_presented = settings_window::tick_if_dirty(!any_presented);
+            if any_presented || settings_presented {
                 next_present_at = now + frame_interval;
                 let after = current_time();
                 ((next_present_at - after) * 1000.0).ceil().clamp(1.0, 16.0) as u32
-            } else if cadence == Cadence::Active {
+            } else if any_active {
                 4
             } else {
                 33
@@ -315,6 +418,7 @@ pub fn run() {
         }
     }
 
+    APP_RUNTIME.with(|slot| *slot.borrow_mut() = None);
     MAIN_HWND.store(0, Ordering::Release);
     unsafe {
         timeEndPeriod(1);
