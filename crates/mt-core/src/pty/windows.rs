@@ -848,17 +848,39 @@ fn process_image_basename(pid: u32) -> Option<String> {
 }
 
 const POWERSHELL_INIT_SCRIPT: &str = r#"# Metalterm PowerShell OSC 7 / OSC 133 integration
+$global:__mt_ran = $false
 $__mt_orig = (Get-Command prompt -ErrorAction SilentlyContinue).ScriptBlock
 function global:prompt {
   $__mt_ok = $?
   $__mt_code = if ($__mt_ok) { 0 } elseif ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) { $LASTEXITCODE } else { 1 }
-  $__mt_cwd = ($ExecutionContext.SessionState.Path.CurrentFileSystemLocation.Path -replace '\\', '/')
   $__mt_esc = [char]27
   $__mt_bel = [char]7
-  [Console]::Write("$__mt_esc]133;D;$__mt_code$__mt_bel$__mt_esc]7;file://localhost/$__mt_cwd$__mt_bel$__mt_esc]133;A$__mt_bel")
+  $__mt_out = ""
+  if ($global:__mt_ran) {
+    $__mt_out += "$__mt_esc]133;D;$__mt_code$__mt_bel"
+  }
+  $__mt_out += "$__mt_esc]9;4;0$__mt_bel"
+  $__mt_raw = $ExecutionContext.SessionState.Path.CurrentFileSystemLocation.Path
+  $__mt_parts = ($__mt_raw -replace '\\', '/') -split '/'
+  $__mt_enc = for ($i = 0; $i -lt $__mt_parts.Length; $i++) {
+    $seg = $__mt_parts[$i]
+    if ($i -eq 0 -and $seg -match '^[A-Za-z]:$') { $seg } else { [System.Uri]::EscapeDataString($seg) }
+  }
+  $__mt_cwd = $__mt_enc -join '/'
+  if ($__mt_cwd -notmatch '^/') { $__mt_cwd = "/$__mt_cwd" }
+  [Console]::Write("$__mt_out$__mt_esc]7;file://localhost$__mt_cwd$__mt_bel$__mt_esc]133;A$__mt_bel")
   $__mt_text = if ($__mt_orig) { & $__mt_orig } else { "PS $($executionContext.SessionState.Path.CurrentLocation)> " }
   if ($null -eq $__mt_text) { $__mt_text = '' }
   return "$__mt_text$__mt_esc]133;B$__mt_bel"
+}
+if (Get-Module PSReadLine -ErrorAction SilentlyContinue) {
+  Set-PSReadLineKeyHandler -Key Enter -ScriptBlock {
+    $__mt_esc = [char]27
+    $__mt_bel = [char]7
+    [Console]::Write("$__mt_esc]133;C$__mt_bel")
+    $global:__mt_ran = $true
+    [Microsoft.PowerShell.PSConsoleReadLine]::AcceptLine()
+  }
 }
 "#;
 

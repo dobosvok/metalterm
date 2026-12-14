@@ -1,5 +1,19 @@
 use super::*;
 
+fn normalize_osc7_path(path: String) -> String {
+    let bytes = path.as_bytes();
+    if bytes.len() >= 3
+        && bytes[0] == b'/'
+        && bytes[1].is_ascii_alphabetic()
+        && bytes[2] == b':'
+        && (bytes.len() == 3 || bytes[3] == b'/')
+    {
+        path[1..].to_owned()
+    } else {
+        path
+    }
+}
+
 fn progress_value(raw: &[u8]) -> Option<u8> {
     if raw.is_empty() {
         return None;
@@ -38,7 +52,7 @@ pub(super) fn dispatch(t: &mut TermState, params: &[&[u8]], bell_terminated: boo
                 && let Some(slash) = rest.find('/')
             {
                 t.record_cwd(
-                    percent_decode(&rest[slash..]),
+                    normalize_osc7_path(percent_decode(&rest[slash..])),
                     osc_host_is_local(&rest[..slash]),
                 );
             }
@@ -401,5 +415,23 @@ pub(super) fn dispatch(t: &mut TermState, params: &[&[u8]], bell_terminated: boo
             }
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn osc7_normalizes_windows_drive_urls_and_keeps_posix_paths() {
+        let mut term = Term::new(80, 24);
+        term.advance(b"\x1b]7;file://localhost/C:/Users/My%20Dir\x07", 1);
+        assert_eq!(term.state.cwd.as_deref(), Some("C:/Users/My Dir"));
+
+        term.advance(b"\x1b]7;file://localhost/D:\x07", 2);
+        assert_eq!(term.state.cwd.as_deref(), Some("D:"));
+
+        term.advance(b"\x1b]7;file://localhost/tmp/work\x07", 3);
+        assert_eq!(term.state.cwd.as_deref(), Some("/tmp/work"));
     }
 }

@@ -36,6 +36,8 @@ pub enum AppShortcut {
     SplitDown,
     TogglePaneZoom,
     FocusPane(NavDirection),
+    ResizePane(NavDirection),
+    EqualizePanes,
     NextPane,
     PrevPane,
     SelectTab(usize),
@@ -116,6 +118,17 @@ pub fn match_shortcut(vk: u16, mods: Modifiers) -> Option<AppShortcut> {
             0x44 => Some(AppShortcut::SplitRight),
             x if x == VK_OEM_PLUS.0 || x == VK_ADD.0 => Some(AppShortcut::SplitRight),
             x if x == VK_OEM_MINUS.0 || x == VK_SUBTRACT.0 => Some(AppShortcut::SplitDown),
+            _ => None,
+        };
+    }
+    if mods.control && mods.option && mods.shift {
+        return match vk {
+            x if x == VK_LEFT.0 => Some(AppShortcut::ResizePane(NavDirection::Left)),
+            x if x == VK_RIGHT.0 => Some(AppShortcut::ResizePane(NavDirection::Right)),
+            x if x == VK_UP.0 => Some(AppShortcut::ResizePane(NavDirection::Up)),
+            x if x == VK_DOWN.0 => Some(AppShortcut::ResizePane(NavDirection::Down)),
+            0x30 => Some(AppShortcut::EqualizePanes),
+            x if x == VK_NUMPAD0.0 => Some(AppShortcut::EqualizePanes),
             _ => None,
         };
     }

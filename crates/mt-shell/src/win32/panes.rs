@@ -47,6 +47,7 @@ pub struct WinTab {
     pub label: String,
     pub shell: Option<String>,
     pub custom_title: Option<String>,
+    pub color: Option<u32>,
     pub panes: Vec<WinPane>,
     pub tree: PaneNode,
     pub focused: PaneId,
@@ -62,6 +63,7 @@ impl WinTab {
             label,
             shell,
             custom_title: None,
+            color: None,
             panes: vec![WinPane {
                 id: pane_id,
                 renderer: first_renderer,
@@ -71,6 +73,38 @@ impl WinTab {
             focused: pane_id,
             zoomed: false,
             next_pane_id: pane_id + 1,
+        }
+    }
+
+    pub fn from_restored(
+        id: u64,
+        label: String,
+        shell: Option<String>,
+        custom_title: Option<String>,
+        color: Option<u32>,
+        zoomed: bool,
+        focused: PaneId,
+        tree: PaneNode,
+        panes: Vec<WinPane>,
+    ) -> Self {
+        let max_id = panes.iter().map(|p| p.id).max().unwrap_or(1);
+        let zoomed = zoomed && panes.len() > 1;
+        let focused = if panes.iter().any(|p| p.id == focused) {
+            focused
+        } else {
+            panes.first().map_or(1, |p| p.id)
+        };
+        Self {
+            id,
+            label,
+            shell,
+            custom_title,
+            color,
+            panes,
+            tree,
+            focused,
+            zoomed,
+            next_pane_id: max_id + 1,
         }
     }
 
@@ -191,6 +225,19 @@ impl WinTab {
 
     pub fn equalize_splits(&mut self) {
         self.tree.equalize();
+    }
+
+    pub fn resize_focused(&mut self, dir: NavDirection, step: f64) -> bool {
+        if self.zoomed || self.panes.len() <= 1 {
+            return false;
+        }
+        let (axis, delta) = match dir {
+            NavDirection::Left => (SplitAxis::Vertical, -step),
+            NavDirection::Right => (SplitAxis::Vertical, step),
+            NavDirection::Up => (SplitAxis::Horizontal, -step),
+            NavDirection::Down => (SplitAxis::Horizontal, step),
+        };
+        self.tree.adjust_nearest(self.focused, axis, delta).1
     }
 
     pub fn pane_at(&self, pt: [f64; 2]) -> Option<PaneId> {
@@ -435,6 +482,38 @@ impl PaneNode {
             *ratio = 0.5;
             first.equalize();
             second.equalize();
+        }
+    }
+
+    fn adjust_nearest(&mut self, target: PaneId, want_axis: SplitAxis, delta: f64) -> (bool, bool) {
+        match self {
+            Self::Leaf(id) => (*id == target, false),
+            Self::Split {
+                axis,
+                ratio,
+                first,
+                second,
+            } => {
+                let (found, adjusted) = first.adjust_nearest(target, want_axis, delta);
+                if found {
+                    return if !adjusted && *axis == want_axis {
+                        *ratio = (*ratio + delta).clamp(0.1, 0.9);
+                        (true, true)
+                    } else {
+                        (true, adjusted)
+                    };
+                }
+                let (found, adjusted) = second.adjust_nearest(target, want_axis, delta);
+                if found {
+                    return if !adjusted && *axis == want_axis {
+                        *ratio = (*ratio + delta).clamp(0.1, 0.9);
+                        (true, true)
+                    } else {
+                        (true, adjusted)
+                    };
+                }
+                (false, false)
+            }
         }
     }
 

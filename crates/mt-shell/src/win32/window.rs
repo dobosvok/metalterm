@@ -1,5 +1,6 @@
 //! Win32 window procedure, input/IME routing, mouse/selection, and frame rendering.
 
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use mt_core::{Button, MouseEvent, MouseModifiers, settings::BellMode};
@@ -37,12 +38,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     FLASHW_TRAY, FLASHWINFO, FlashWindowEx, GWL_EXSTYLE, GWLP_USERDATA, GetClientRect, GetSystemMenu,
     GetWindowLongPtrW, GetWindowLongW, GetWindowPlacement, GetWindowRect, HTCAPTION, HTCLIENT,
     HTCLOSE, HTMAXBUTTON, HTMINBUTTON, HTTOP, HTTOPLEFT, HTTOPRIGHT, IDC_ARROW, IDC_HAND,
-    IDC_IBEAM, IDC_SIZENS, IDC_SIZEWE, IsZoomed, KillTimer, LWA_ALPHA, LoadCursorW, MF_BYCOMMAND, MF_ENABLED, MF_GRAYED,
-    NCCALCSIZE_PARAMS, PostMessageW, PostQuitMessage, SC_MAXIMIZE, SC_MINIMIZE, SC_MOVE,
-    SC_RESTORE, SC_SIZE, SM_CXPADDEDBORDER, SM_CYSIZEFRAME, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE,
-    SW_SHOW, SW_SHOWMAXIMIZED, SWP_NOACTIVATE, SWP_NOZORDER, SetCursor, SetLayeredWindowAttributes,
-    SetTimer, SetWindowLongPtrW, SetWindowLongW, SetWindowPos, SetWindowTextW, ShowWindow,
-    TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, WHEEL_DELTA, WINDOWPLACEMENT, WM_APP,
+    IDC_IBEAM, IDC_SIZENS, IDC_SIZEWE, IsIconic, IsZoomed, KillTimer, LWA_ALPHA, LoadCursorW,
+    MF_BYCOMMAND, MF_ENABLED, MF_GRAYED, NCCALCSIZE_PARAMS, PostMessageW, PostQuitMessage,
+    SC_MAXIMIZE, SC_MINIMIZE, SC_MOVE, SC_RESTORE, SC_SIZE, SM_CXPADDEDBORDER, SM_CYSIZEFRAME,
+    SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED, SWP_NOACTIVATE, SWP_NOZORDER,
+    SetCursor, SetForegroundWindow, SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW,
+    SetWindowLongW, SetWindowPos, SetWindowTextW, ShowWindow, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    TrackPopupMenu, WHEEL_DELTA, WINDOWPLACEMENT, WM_APP,
     WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES,
     WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION,
     WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP,
@@ -57,12 +59,15 @@ use super::keys::{
     self, AppShortcut, current_modifiers, encode_win_key, is_text_deletion_vk, overlay_key_from_vk,
     overlay_mods,
 };
-use super::panes::{PaneId, SplitAxis, SplitDividerLayout, WinTab};
+use super::notify::WinNotifier;
+use super::panes::{PaneId, PaneNode, SplitAxis, SplitDividerLayout, WinPane, WinTab};
+use super::workspace::{SavedNode, SavedTab, SavedWindow};
 use super::{clipboard, current_time, drain_main_callbacks, swapchain::SwapChainSurface};
 
 pub const WM_APP_DISPATCH: u32 = WM_APP + 1;
 pub const WM_APP_WAKE: u32 = WM_APP + 2;
 pub const WM_APP_SETTINGS_CHANGED: u32 = WM_APP + 3;
+pub const WM_APP_NOTIFY: u32 = WM_APP + 4;
 const SIZEMOVE_TIMER_ID: usize = 1;
 const PLUS_HOLD_TIMER_ID: usize = 2;
 const PLUS_LONG_PRESS_MS: u32 = 320;
@@ -86,12 +91,27 @@ const CMD_SPLIT_RIGHT: u32 = 9;
 const CMD_SPLIT_DOWN: u32 = 10;
 const CMD_TOGGLE_ZOOM: u32 = 11;
 const CMD_NEW_WINDOW: u32 = 12;
+const CMD_EQUALIZE_PANES: u32 = 13;
 const CMD_TAB_DUPLICATE: u32 = 20;
 const CMD_TAB_CLOSE: u32 = 21;
 const CMD_TAB_CLOSE_OTHERS: u32 = 22;
 const CMD_TAB_CLOSE_RIGHT: u32 = 23;
 const CMD_TAB_RENAME: u32 = 24;
+const CMD_TAB_COLOR_MENU: u32 = 25;
+const CMD_TAB_COLOR_CLEAR: u32 = 29;
+const CMD_TAB_COLOR_BASE: u32 = 30;
 const CMD_SHELL_BASE: u32 = 100;
+
+const TAB_COLOR_PRESETS: [(&str, u32); 8] = [
+    ("Crimson", 0xE548_4DFF),
+    ("Amber", 0xF76B_15FF),
+    ("Gold", 0xFFB2_24FF),
+    ("Emerald", 0x30A4_6CFF),
+    ("Teal", 0x12A5_94FF),
+    ("Cobalt", 0x3E63_DDFF),
+    ("Violet", 0x8E4E_C6FF),
+    ("Magenta", 0xE93D_82FF),
+];
 
 fn autoscroll_lines_per_second(overshoot: f64) -> f64 {
     if overshoot == 0.0 {
@@ -394,6 +414,7 @@ pub struct WindowState {
     tracking_nc_mouse: bool,
     window_active: bool,
     taskbar: TaskbarProgress,
+    notifier: WinNotifier,
     next_tab_id: u64,
     plus_press_start: Option<f64>,
     plus_menu_opened: bool,
@@ -455,56 +476,27 @@ fn shell_display_label(shell: Option<&str>) -> String {
 }
 
 impl WindowState {
-    fn new(
+    fn from_tabs_init(
         hwnd: HWND,
         ctx: Rc<GpuContext>,
-        initial_tab: Option<WinTab>,
-        shell: Option<&str>,
-    ) -> Result<Self, String> {
-        let mut rect = RECT::default();
-        unsafe {
-            let _ = GetClientRect(hwnd, &mut rect);
-        }
-        let width = (rect.right - rect.left).max(1) as u32;
-        let height = (rect.bottom - rect.top).max(1) as u32;
-        let dpi = unsafe { GetDpiForWindow(hwnd) };
-        let scale = if dpi == 0 { 1.0 } else { f64::from(dpi) / 96.0 };
-
-        let surface = SwapChainSurface::new(&ctx.gpu, hwnd, width, height)?;
-        let now = current_time();
-        let mut chrome =
-            Renderer::new(Rc::clone(&ctx), scale).map_err(|e| format!("chrome init: {e}"))?;
-        chrome.set_win_chrome_only(true);
-        chrome.resize(f64::from(width), f64::from(height), scale);
-        chrome.start_clock(now);
-        chrome.pacer.wake_once(now);
-
-        let first_tab = match initial_tab {
-            Some(mut tab) => {
-                tab.id = 1;
-                for pane in &mut tab.panes {
-                    pane.renderer.set_win_window_active(true, now);
-                }
-                tab
-            }
-            None => {
-                let mut renderer = Renderer::new(Rc::clone(&ctx), scale)
-                    .map_err(|e| format!("renderer init: {e}"))?;
-                renderer.resize_with_header(f64::from(width), f64::from(height), scale, false);
-                renderer.start_clock(now);
-                renderer.start_session_with_shell(shell);
-                renderer.pacer.wake_once(now);
-                WinTab::new(1, shell_display_label(shell), shell.map(str::to_owned), renderer)
-            }
-        };
-
+        surface: SwapChainSurface,
+        chrome: Renderer,
+        tabs: Vec<WinTab>,
+        active: usize,
+        width: u32,
+        height: u32,
+        scale: f64,
+        now: f64,
+    ) -> Self {
+        let next_tab_id = tabs.iter().map(|t| t.id).max().unwrap_or(0) + 1;
+        let active = active.min(tabs.len().saturating_sub(1));
         let mut state = Self {
             hwnd,
             ctx,
             surface,
             chrome,
-            tabs: vec![first_tab],
-            active: 0,
+            tabs,
+            active,
             scale,
             width,
             height,
@@ -538,7 +530,8 @@ impl WindowState {
             tracking_nc_mouse: false,
             window_active: true,
             taskbar: TaskbarProgress::new(),
-            next_tab_id: 2,
+            notifier: WinNotifier::new(hwnd, WM_APP_NOTIFY),
+            next_tab_id,
             plus_press_start: None,
             plus_menu_opened: false,
             tab_drag: None,
@@ -557,7 +550,143 @@ impl WindowState {
         state.relayout_active_tab(now);
         state.sync_title();
         state.sync_tabs_chrome(now);
-        Ok(state)
+        state
+    }
+
+    fn init_surface_and_chrome(
+        hwnd: HWND,
+        ctx: &Rc<GpuContext>,
+    ) -> Result<(u32, u32, f64, f64, SwapChainSurface, Renderer), String> {
+        let mut rect = RECT::default();
+        unsafe {
+            let _ = GetClientRect(hwnd, &mut rect);
+        }
+        let width = (rect.right - rect.left).max(1) as u32;
+        let height = (rect.bottom - rect.top).max(1) as u32;
+        let dpi = unsafe { GetDpiForWindow(hwnd) };
+        let scale = if dpi == 0 { 1.0 } else { f64::from(dpi) / 96.0 };
+
+        let surface = SwapChainSurface::new(&ctx.gpu, hwnd, width, height)?;
+        let now = current_time();
+        let mut chrome =
+            Renderer::new(Rc::clone(ctx), scale).map_err(|e| format!("chrome init: {e}"))?;
+        chrome.set_win_chrome_only(true);
+        chrome.resize(f64::from(width), f64::from(height), scale);
+        chrome.start_clock(now);
+        chrome.pacer.wake_once(now);
+        Ok((width, height, scale, now, surface, chrome))
+    }
+
+    fn spawn_pane_for_init(
+        ctx: &Rc<GpuContext>,
+        scale: f64,
+        w: u32,
+        h: u32,
+        shell: Option<&str>,
+        exact_cwd: Option<&Path>,
+        now: f64,
+    ) -> Result<Renderer, String> {
+        let mut renderer =
+            Renderer::new(Rc::clone(ctx), scale).map_err(|e| format!("renderer init: {e}"))?;
+        renderer.resize_with_header(f64::from(w), f64::from(h), scale, false);
+        renderer.set_win_window_active(true, now);
+        renderer.start_clock(now);
+        if let Some(dir) = exact_cwd.filter(|d| d.is_dir()) {
+            renderer.start_session_with_shell_at(shell, dir);
+        } else {
+            renderer.start_session_with_shell(shell);
+        }
+        renderer.pacer.wake_once(now);
+        Ok(renderer)
+    }
+
+    fn new(
+        hwnd: HWND,
+        ctx: Rc<GpuContext>,
+        initial_tab: Option<WinTab>,
+        shell: Option<&str>,
+    ) -> Result<Self, String> {
+        let (width, height, scale, now, surface, chrome) = Self::init_surface_and_chrome(hwnd, &ctx)?;
+        let first_tab = match initial_tab {
+            Some(mut tab) => {
+                tab.id = 1;
+                for pane in &mut tab.panes {
+                    pane.renderer.set_win_window_active(true, now);
+                }
+                tab
+            }
+            None => {
+                let renderer =
+                    Self::spawn_pane_for_init(&ctx, scale, width, height, shell, None, now)?;
+                WinTab::new(1, shell_display_label(shell), shell.map(str::to_owned), renderer)
+            }
+        };
+        Ok(Self::from_tabs_init(
+            hwnd,
+            ctx,
+            surface,
+            chrome,
+            vec![first_tab],
+            0,
+            width,
+            height,
+            scale,
+            now,
+        ))
+    }
+
+    fn new_restored(hwnd: HWND, ctx: Rc<GpuContext>, saved: SavedWindow) -> Result<Self, String> {
+        let (width, height, scale, now, surface, chrome) = Self::init_surface_and_chrome(hwnd, &ctx)?;
+        let mut tabs = Vec::with_capacity(saved.tabs.len());
+        for (i, st) in saved.tabs.into_iter().enumerate() {
+            let mut next_pid = 1u64;
+            let mut panes = Vec::new();
+            let mut focused_id = 1u64;
+            let mut leaf_ord = 0usize;
+            let tree = rebuild_saved_node(
+                &st.tree,
+                &ctx,
+                scale,
+                width,
+                height,
+                st.shell.as_deref(),
+                now,
+                st.focused_leaf_idx,
+                &mut next_pid,
+                &mut leaf_ord,
+                &mut focused_id,
+                &mut panes,
+            )?;
+            let mut tab = WinTab::from_restored(
+                (i as u64) + 1,
+                st.label,
+                st.shell,
+                st.custom_title,
+                st.color,
+                st.zoomed,
+                focused_id,
+                tree,
+                panes,
+            );
+            tab.id = (i as u64) + 1;
+            tabs.push(tab);
+        }
+        if tabs.is_empty() {
+            let renderer = Self::spawn_pane_for_init(&ctx, scale, width, height, None, None, now)?;
+            tabs.push(WinTab::new(1, shell_display_label(None), None, renderer));
+        }
+        Ok(Self::from_tabs_init(
+            hwnd,
+            ctx,
+            surface,
+            chrome,
+            tabs,
+            saved.active_tab,
+            width,
+            height,
+            scale,
+            now,
+        ))
     }
 
     #[inline]
@@ -618,14 +747,29 @@ impl WindowState {
         self.sync_dividers_chrome(now);
     }
 
-    fn create_pane_renderer(&self, shell: Option<&str>, now: f64) -> Option<Renderer> {
+    fn active_cwd_path(&self) -> Option<PathBuf> {
+        let r = self.active();
+        if r.has_remote_session_cwd() {
+            return None;
+        }
+        r.session_cwd()
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir())
+    }
+
+    fn create_pane_renderer(
+        &self,
+        shell: Option<&str>,
+        inherited_cwd: Option<&Path>,
+        now: f64,
+    ) -> Option<Renderer> {
         let mut renderer = Renderer::new(Rc::clone(&self.ctx), self.scale).ok()?;
         let body = self.body_rect();
         renderer.resize_with_header(body[2], body[3], self.scale, false);
         renderer.set_win_maximized(unsafe { IsZoomed(self.hwnd) }.as_bool(), now);
         renderer.set_win_window_active(self.window_active, now);
         renderer.start_clock(now);
-        renderer.start_session_with_shell(shell);
+        renderer.start_session_with_shell_in(shell, inherited_cwd);
         renderer.pacer.wake_once(now);
         Some(renderer)
     }
@@ -698,6 +842,7 @@ impl WindowState {
                     let was_active = tab_idx == self.active;
                     self.tabs[tab_idx].panes[0].renderer.close_session();
                     if self.tabs.len() == 1 {
+                        super::save_all_windows_workspace();
                         save_window_placement(self.hwnd);
                         let _ = unsafe { DestroyWindow(self.hwnd) };
                         return false;
@@ -731,7 +876,9 @@ impl WindowState {
         }
         let window_active = self.window_active;
         let mut any_setting_change = false;
+        let mut pending_toasts: Vec<(String, String)> = Vec::new();
         for (ti, tab) in self.tabs.iter_mut().enumerate() {
+            let tab_title = tab.display_title();
             for pane in &mut tab.panes {
                 if let Some(bell) = pane.renderer.take_bell() {
                     match bell {
@@ -744,13 +891,24 @@ impl WindowState {
                         _ => {}
                     }
                 }
-                if pane.renderer.take_notification().is_some() {
+                if let Some(note) = pane.renderer.take_notification() {
                     flash_taskbar_if_inactive(self.hwnd, window_active);
+                    if !window_active {
+                        let title = if note.title.trim().is_empty() {
+                            tab_title.clone()
+                        } else {
+                            note.title
+                        };
+                        pending_toasts.push((title, note.body));
+                    }
                 }
                 if pane.renderer.took_setting_change() {
                     any_setting_change = true;
                 }
             }
+        }
+        for (title, body) in pending_toasts {
+            self.notifier.show(&title, &body);
         }
         if any_setting_change {
             self.chrome.adopt_all_settings();
@@ -849,6 +1007,7 @@ impl WindowState {
                 title: tab.display_title(),
                 active: i == self.active,
                 activity: tab.tab_activity(),
+                accent_color: tab.color,
             })
             .collect();
         self.chrome.set_win_tabs(items, visible, now);
@@ -918,7 +1077,8 @@ impl WindowState {
     }
 
     fn new_tab_with_shell_at(&mut self, shell: Option<&str>, insert_idx: usize, now: f64) {
-        let Some(renderer) = self.create_pane_renderer(shell, now) else {
+        let cwd = self.active_cwd_path();
+        let Some(renderer) = self.create_pane_renderer(shell, cwd.as_deref(), now) else {
             return;
         };
         self.cancel_tab_drag(now, true);
@@ -957,6 +1117,7 @@ impl WindowState {
     }
 
     fn force_close_window(&mut self) {
+        super::save_all_windows_workspace();
         save_window_placement(self.hwnd);
         for tab in &mut self.tabs {
             for pane in &mut tab.panes {
@@ -1257,7 +1418,8 @@ impl WindowState {
 
     fn split_active_pane(&mut self, axis: SplitAxis, now: f64) {
         let shell = self.active_tab().shell.clone();
-        let Some(renderer) = self.create_pane_renderer(shell.as_deref(), now) else {
+        let cwd = self.active_cwd_path();
+        let Some(renderer) = self.create_pane_renderer(shell.as_deref(), cwd.as_deref(), now) else {
             return;
         };
         self.selecting = false;
@@ -1363,6 +1525,10 @@ impl WindowState {
             CMD_SPLIT_RIGHT => self.split_active_pane(SplitAxis::Vertical, now),
             CMD_SPLIT_DOWN => self.split_active_pane(SplitAxis::Horizontal, now),
             CMD_TOGGLE_ZOOM => self.toggle_pane_zoom(now),
+            CMD_EQUALIZE_PANES => {
+                self.active_tab_mut().equalize_splits();
+                self.relayout_active_tab(now);
+            }
             CMD_NEW_WINDOW => self.open_new_window(),
             CMD_CLEAR => self.active_mut().clear_screen(now),
             CMD_FIND => self.active_mut().toggle_overlay(OverlayKind::Find, now),
@@ -1376,6 +1542,23 @@ impl WindowState {
             CMD_TAB_RENAME => {
                 let idx = popup_tab.unwrap_or(self.active);
                 self.open_tab_rename(idx, now);
+            }
+            CMD_TAB_COLOR_MENU => {
+                let idx = popup_tab.unwrap_or(self.active);
+                self.show_tab_color_menu(idx, now);
+            }
+            CMD_TAB_COLOR_CLEAR => {
+                let idx = popup_tab.unwrap_or(self.active).min(self.tabs.len().saturating_sub(1));
+                self.tabs[idx].color = None;
+                self.sync_tabs_chrome(now);
+            }
+            id if (CMD_TAB_COLOR_BASE..CMD_TAB_COLOR_BASE + TAB_COLOR_PRESETS.len() as u32)
+                .contains(&id) =>
+            {
+                let idx = popup_tab.unwrap_or(self.active).min(self.tabs.len().saturating_sub(1));
+                let preset_idx = (id - CMD_TAB_COLOR_BASE) as usize;
+                self.tabs[idx].color = Some(TAB_COLOR_PRESETS[preset_idx].1);
+                self.sync_tabs_chrome(now);
             }
             CMD_TAB_CLOSE => {
                 let idx = popup_tab.unwrap_or(self.active);
@@ -1414,6 +1597,7 @@ impl WindowState {
                 enabled: true,
                 separator_before: false,
                 accent_dot: true,
+                dot_color: None,
             })
             .collect();
         let anchor = if let Some([x, y, _, h]) = self.chrome.win_plus_button_rect() {
@@ -1443,6 +1627,7 @@ impl WindowState {
                 enabled: true,
                 separator_before: false,
                 accent_dot: false,
+                dot_color: None,
             },
             WinPopupItem {
                 id: CMD_TAB_RENAME,
@@ -1451,6 +1636,16 @@ impl WindowState {
                 enabled: true,
                 separator_before: false,
                 accent_dot: false,
+                dot_color: None,
+            },
+            WinPopupItem {
+                id: CMD_TAB_COLOR_MENU,
+                label: "Tab Color...".to_owned(),
+                shortcut: None,
+                enabled: true,
+                separator_before: false,
+                accent_dot: self.tabs[idx].color.is_some(),
+                dot_color: self.tabs[idx].color,
             },
             WinPopupItem {
                 id: CMD_TAB_CLOSE,
@@ -1459,6 +1654,7 @@ impl WindowState {
                 enabled: true,
                 separator_before: true,
                 accent_dot: false,
+                dot_color: None,
             },
             WinPopupItem {
                 id: CMD_TAB_CLOSE_OTHERS,
@@ -1467,6 +1663,7 @@ impl WindowState {
                 enabled: self.tabs.len() > 1,
                 separator_before: false,
                 accent_dot: false,
+                dot_color: None,
             },
             WinPopupItem {
                 id: CMD_TAB_CLOSE_RIGHT,
@@ -1475,6 +1672,7 @@ impl WindowState {
                 enabled: idx + 1 < self.tabs.len(),
                 separator_before: false,
                 accent_dot: false,
+                dot_color: None,
             },
         ];
         let anchor = if let Some([x, y, _, h]) = self.chrome.win_tab_rect(idx) {
@@ -1485,6 +1683,44 @@ impl WindowState {
         self.hovered_popup_item = false;
         self.chrome
             .open_win_popup(anchor, Some("TAB".to_owned()), items, now);
+    }
+
+    fn show_tab_color_menu(&mut self, idx: usize, now: f64) {
+        if idx >= self.tabs.len() {
+            return;
+        }
+        self.popup_tab_index = Some(idx);
+        let current = self.tabs[idx].color;
+        let mut items: Vec<WinPopupItem> = TAB_COLOR_PRESETS
+            .iter()
+            .enumerate()
+            .map(|(i, &(name, color))| WinPopupItem {
+                id: CMD_TAB_COLOR_BASE + i as u32,
+                label: name.to_owned(),
+                shortcut: (current == Some(color)).then(|| "Active".to_owned()),
+                enabled: true,
+                separator_before: false,
+                accent_dot: true,
+                dot_color: Some(color),
+            })
+            .collect();
+        items.push(WinPopupItem {
+            id: CMD_TAB_COLOR_CLEAR,
+            label: "Default Color".to_owned(),
+            shortcut: None,
+            enabled: current.is_some(),
+            separator_before: true,
+            accent_dot: false,
+            dot_color: None,
+        });
+        let anchor = if let Some([x, y, _, h]) = self.chrome.win_tab_rect(idx) {
+            [x, y + h + 4.0 * self.scale]
+        } else {
+            [12.0 * self.scale, 36.0 * self.scale]
+        };
+        self.hovered_popup_item = false;
+        self.chrome
+            .open_win_popup(anchor, Some("TAB COLOR".to_owned()), items, now);
     }
 
     fn copy_selection(&mut self, now: f64) {
@@ -1563,6 +1799,15 @@ impl WindowState {
                     self.focus_pane(id, now);
                 }
             }
+            AppShortcut::ResizePane(dir) => {
+                if self.active_tab_mut().resize_focused(dir, 0.05) {
+                    self.relayout_active_tab(now);
+                }
+            }
+            AppShortcut::EqualizePanes => {
+                self.active_tab_mut().equalize_splits();
+                self.relayout_active_tab(now);
+            }
             AppShortcut::NextPane => {
                 if let Some(id) = self.active_tab().cycle_focus(1) {
                     self.focus_pane(id, now);
@@ -1605,9 +1850,10 @@ impl WindowState {
             enabled,
             separator_before,
             accent_dot,
+            dot_color: None,
         };
 
-        let mut items = Vec::with_capacity(14 + shells.len());
+        let mut items = Vec::with_capacity(15 + shells.len());
         items.push(item(
             CMD_COPY,
             "Copy".to_owned(),
@@ -1664,6 +1910,14 @@ impl WindowState {
                 "Zoom Pane".to_owned()
             },
             Some("Ctrl+Shift+Enter"),
+            multi_pane,
+            false,
+            false,
+        ));
+        items.push(item(
+            CMD_EQUALIZE_PANES,
+            "Equalize Panes".to_owned(),
+            Some("Ctrl+Alt+Shift+0"),
             multi_pane,
             false,
             false,
@@ -1992,7 +2246,9 @@ impl WindowState {
                         self.last_tab_click_pos = (x, y);
                         self.last_tab_click_idx = Some(idx);
                         self.switch_to_tab(idx, now);
-                        if let Some(rect) = self.chrome.win_tab_rect(idx) {
+                        if (self.tabs.len() > 1 || super::window_count() > 1)
+                            && let Some(rect) = self.chrome.win_tab_rect(idx)
+                        {
                             self.tab_drag = Some(WinTabDragState {
                                 tab_idx: idx,
                                 start_x: f64::from(x),
@@ -2265,31 +2521,51 @@ impl WindowState {
             if !drag.dragging && (pt[0] - drag.start_x).abs() >= 6.0 * self.scale {
                 drag.dragging = true;
             }
-            if drag.dragging && self.tabs.len() > 1 {
+            if drag.dragging {
                 let tear_margin = 36.0 * self.scale;
                 let header_h = self.chrome.win_header_height();
-                if pt[1] < -tear_margin || pt[1] > header_h + tear_margin {
-                    let grab_offset_x = drag.grab_offset_x.round() as i32;
-                    self.cancel_tab_drag(now, true);
-                    let detached = self.tabs.remove(drag.tab_idx);
-                    if self.active >= self.tabs.len() {
-                        self.active = self.tabs.len() - 1;
-                    } else if drag.tab_idx < self.active {
-                        self.active -= 1;
-                    }
-                    self.hovered_tab = None;
-                    self.chrome.set_win_tab_hover(None, now);
-                    self.relayout_active_tab(now);
-                    self.sync_title();
-                    self.sync_tabs_chrome(now);
+                let outside_vert = pt[1] < -tear_margin || pt[1] > header_h + tear_margin;
+                let outside_horiz = pt[0] < -tear_margin || pt[0] > f64::from(self.width) + tear_margin;
+                if outside_vert || outside_horiz {
                     let mut screen_pt = POINT { x, y };
                     let _ = unsafe { ClientToScreen(self.hwnd, &mut screen_pt) };
-                    let _ = super::spawn_window(
-                        Some(detached),
-                        Some((screen_pt.x - grab_offset_x, screen_pt.y - 16)),
-                        None,
-                    );
-                    return;
+                    let has_target = super::find_tab_drop_target(self.hwnd, screen_pt).is_some();
+                    if self.tabs.len() == 1 && has_target {
+                        self.cancel_tab_drag(now, true);
+                        let detached = self.tabs.remove(0);
+                        if let Err(returned) =
+                            super::dock_tab_into_window_at(self.hwnd, screen_pt, detached)
+                        {
+                            self.tabs.push(returned);
+                            return;
+                        }
+                        let _ = unsafe { DestroyWindow(self.hwnd) };
+                        return;
+                    } else if self.tabs.len() > 1 && (outside_vert || has_target) {
+                        let grab_offset_x = drag.grab_offset_x.round() as i32;
+                        self.cancel_tab_drag(now, true);
+                        let detached = self.tabs.remove(drag.tab_idx);
+                        if self.active >= self.tabs.len() {
+                            self.active = self.tabs.len() - 1;
+                        } else if drag.tab_idx < self.active {
+                            self.active -= 1;
+                        }
+                        self.hovered_tab = None;
+                        self.chrome.set_win_tab_hover(None, now);
+                        self.relayout_active_tab(now);
+                        self.sync_title();
+                        self.sync_tabs_chrome(now);
+                        if let Err(returned) =
+                            super::dock_tab_into_window_at(self.hwnd, screen_pt, detached)
+                        {
+                            let _ = super::spawn_window(
+                                Some(returned),
+                                Some((screen_pt.x - grab_offset_x, screen_pt.y - 16)),
+                                None,
+                            );
+                        }
+                        return;
+                    }
                 }
             }
             if drag.dragging
@@ -3289,6 +3565,17 @@ impl WindowState {
                 self.sync_tabs_chrome(now);
                 Some(LRESULT(0))
             }
+            WM_APP_NOTIFY => {
+                if (lparam.0 as u32) == 0x0405 {
+                    unsafe {
+                        if IsIconic(self.hwnd).as_bool() {
+                            let _ = ShowWindow(self.hwnd, SW_RESTORE);
+                        }
+                        let _ = SetForegroundWindow(self.hwnd);
+                    }
+                }
+                Some(LRESULT(0))
+            }
             WM_CLOSE => {
                 let now = current_time();
                 self.request_close(PendingWinClose::Window, now);
@@ -3418,6 +3705,60 @@ pub fn create_main_window(
     Ok((hwnd, maximized))
 }
 
+pub fn create_restored_window(
+    hinstance: windows::Win32::Foundation::HMODULE,
+    class_name: PCWSTR,
+    ctx: Rc<GpuContext>,
+    saved: SavedWindow,
+) -> Result<(HWND, bool), String> {
+    let maximized = saved.maximized;
+    let title = HSTRING::from("Metalterm");
+    let hwnd = unsafe {
+        CreateWindowExW(
+            Default::default(),
+            class_name,
+            &title,
+            windows::Win32::UI::WindowsAndMessaging::WS_OVERLAPPEDWINDOW
+                | windows::Win32::UI::WindowsAndMessaging::WS_CLIPCHILDREN
+                | windows::Win32::UI::WindowsAndMessaging::WS_CLIPSIBLINGS,
+            saved.x,
+            saved.y,
+            saved.w,
+            saved.h,
+            None,
+            None,
+            Some(hinstance.into()),
+            None,
+        )
+    }
+    .map_err(|e| format!("CreateWindowExW: {e}"))?;
+
+    let state = match WindowState::new_restored(hwnd, ctx, saved) {
+        Ok(mut state) => {
+            if maximized {
+                let now = current_time();
+                state.chrome.set_win_maximized(true, now);
+                for tab in &mut state.tabs {
+                    for pane in &mut tab.panes {
+                        pane.renderer.set_win_maximized(true, now);
+                    }
+                }
+            }
+            state
+        }
+        Err(err) => {
+            let _ = unsafe { DestroyWindow(hwnd) };
+            return Err(err);
+        }
+    };
+    let raw = Box::into_raw(Box::new(state));
+    unsafe {
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw as isize);
+        DragAcceptFiles(hwnd, true);
+    }
+    Ok((hwnd, maximized))
+}
+
 pub fn tick_hwnd(hwnd: HWND, vsync: bool) -> (Cadence, bool) {
     let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut WindowState;
     if ptr.is_null() {
@@ -3426,4 +3767,216 @@ pub fn tick_hwnd(hwnd: HWND, vsync: bool) -> (Cadence, bool) {
     let state = unsafe { &mut *ptr };
     let presented = state.tick(vsync);
     (state.cadence(current_time()), presented)
+}
+
+pub fn is_point_in_tab_bar(hwnd: HWND, screen_pt: POINT) -> bool {
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const WindowState;
+    if ptr.is_null() || unsafe { IsIconic(hwnd) }.as_bool() {
+        return false;
+    }
+    let state = unsafe { &*ptr };
+    let mut pt = screen_pt;
+    if !unsafe { ScreenToClient(hwnd, &mut pt) }.as_bool() {
+        return false;
+    }
+    let max_y = (state.chrome.win_header_height() + 12.0 * state.scale).round() as i32;
+    pt.x >= 0 && pt.x < state.width as i32 && pt.y >= 0 && pt.y <= max_y
+}
+
+pub fn accept_dropped_tab(hwnd: HWND, screen_pt: POINT, mut tab: WinTab) -> Result<(), WinTab> {
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut WindowState;
+    if ptr.is_null() {
+        return Err(tab);
+    }
+    let state = unsafe { &mut *ptr };
+    let now = current_time();
+    let maximized = unsafe { IsZoomed(hwnd) }.as_bool();
+    let mut pt = screen_pt;
+    let _ = unsafe { ScreenToClient(hwnd, &mut pt) };
+    let insert_idx = state
+        .chrome
+        .win_tab_drop_index(f64::from(pt.x))
+        .unwrap_or(state.tabs.len())
+        .min(state.tabs.len());
+
+    let id = state.next_tab_id;
+    state.next_tab_id += 1;
+    tab.id = id;
+    for pane in &mut tab.panes {
+        pane.renderer.set_win_maximized(maximized, now);
+        pane.renderer.set_win_window_active(true, now);
+        pane.renderer.pacer.wake_once(now);
+    }
+    let from_rect = state.chrome.win_tab_rect(state.active);
+    state.tabs.insert(insert_idx, tab);
+    state.active = insert_idx;
+    state.hovered_tab = None;
+    state.relayout_active_tab(now);
+    state.sync_title();
+    state.sync_tabs_chrome(now);
+    state.chrome.animate_win_tab_open(id, now);
+    state.chrome.animate_win_tab_switch(from_rect, now);
+    Ok(())
+}
+
+pub fn snapshot_window(hwnd: HWND) -> Option<SavedWindow> {
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const WindowState;
+    if ptr.is_null() {
+        return None;
+    }
+    let state = unsafe { &*ptr };
+    if state.tabs.is_empty() {
+        return None;
+    }
+    let mut wp = WINDOWPLACEMENT {
+        length: size_of::<WINDOWPLACEMENT>() as u32,
+        ..Default::default()
+    };
+    if unsafe { GetWindowPlacement(hwnd, &mut wp) }.is_err() {
+        return None;
+    }
+    let r = wp.rcNormalPosition;
+    let maximized = unsafe { IsZoomed(hwnd) }.as_bool();
+    let tabs: Vec<SavedTab> = state
+        .tabs
+        .iter()
+        .map(|tab| {
+            let mut leaf_idx = 0usize;
+            let mut focused_leaf_idx = 0usize;
+            let tree = snapshot_node(tab, &tab.tree, &mut leaf_idx, &mut focused_leaf_idx);
+            SavedTab {
+                label: tab.label.clone(),
+                shell: tab.shell.clone(),
+                custom_title: tab.custom_title.clone(),
+                color: tab.color,
+                zoomed: tab.zoomed,
+                focused_leaf_idx,
+                tree,
+            }
+        })
+        .collect();
+    Some(SavedWindow {
+        x: r.left,
+        y: r.top,
+        w: (r.right - r.left).max(320),
+        h: (r.bottom - r.top).max(200),
+        maximized,
+        active_tab: state.active.min(tabs.len().saturating_sub(1)),
+        tabs,
+    })
+}
+
+fn snapshot_node(
+    tab: &WinTab,
+    node: &PaneNode,
+    leaf_idx: &mut usize,
+    focused_leaf_idx: &mut usize,
+) -> SavedNode {
+    match node {
+        PaneNode::Leaf(id) => {
+            if *id == tab.focused {
+                *focused_leaf_idx = *leaf_idx;
+            }
+            *leaf_idx += 1;
+            let cwd = tab
+                .pane(*id)
+                .filter(|p| !p.renderer.has_remote_session_cwd())
+                .and_then(|p| p.renderer.session_cwd().map(str::to_owned));
+            SavedNode::Leaf { cwd }
+        }
+        PaneNode::Split {
+            axis,
+            ratio,
+            first,
+            second,
+        } => SavedNode::Split {
+            axis: *axis,
+            ratio: *ratio,
+            first: Box::new(snapshot_node(tab, first, leaf_idx, focused_leaf_idx)),
+            second: Box::new(snapshot_node(tab, second, leaf_idx, focused_leaf_idx)),
+        },
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rebuild_saved_node(
+    saved: &SavedNode,
+    ctx: &Rc<GpuContext>,
+    scale: f64,
+    w: u32,
+    h: u32,
+    shell: Option<&str>,
+    now: f64,
+    focused_leaf_idx: usize,
+    next_pid: &mut u64,
+    leaf_ord: &mut usize,
+    focused_id: &mut u64,
+    panes: &mut Vec<WinPane>,
+) -> Result<PaneNode, String> {
+    match saved {
+        SavedNode::Leaf { cwd } => {
+            let pid = *next_pid;
+            *next_pid += 1;
+            if *leaf_ord == focused_leaf_idx {
+                *focused_id = pid;
+            }
+            *leaf_ord += 1;
+            let renderer = WindowState::spawn_pane_for_init(
+                ctx,
+                scale,
+                w,
+                h,
+                shell,
+                cwd.as_deref().map(Path::new),
+                now,
+            )?;
+            panes.push(WinPane {
+                id: pid,
+                renderer,
+                rect: [0.0; 4],
+            });
+            Ok(PaneNode::Leaf(pid))
+        }
+        SavedNode::Split {
+            axis,
+            ratio,
+            first,
+            second,
+        } => {
+            let f = rebuild_saved_node(
+                first,
+                ctx,
+                scale,
+                w,
+                h,
+                shell,
+                now,
+                focused_leaf_idx,
+                next_pid,
+                leaf_ord,
+                focused_id,
+                panes,
+            )?;
+            let s = rebuild_saved_node(
+                second,
+                ctx,
+                scale,
+                w,
+                h,
+                shell,
+                now,
+                focused_leaf_idx,
+                next_pid,
+                leaf_ord,
+                focused_id,
+                panes,
+            )?;
+            Ok(PaneNode::Split {
+                axis: *axis,
+                ratio: *ratio,
+                first: Box::new(f),
+                second: Box::new(s),
+            })
+        }
+    }
 }

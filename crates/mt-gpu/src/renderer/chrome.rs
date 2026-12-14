@@ -1964,6 +1964,10 @@ impl Renderer {
                 } else {
                     0.72
                 };
+                let dot_fill = item.dot_color.map_or_else(
+                    || Role::Accent.at(&theme, (dot_alpha * alpha) as f32),
+                    |c| crate::elements::kit::with_alpha(c, (dot_alpha * alpha) as f32),
+                );
                 kit.panel(
                     crate::elements::kit::Rect {
                         x: tx,
@@ -1972,7 +1976,7 @@ impl Renderer {
                         h: dot_s,
                     },
                     dot_s * 0.5,
-                    Role::Accent.at(&theme, (dot_alpha * alpha) as f32),
+                    dot_fill,
                     0,
                     0.0,
                 );
@@ -2745,7 +2749,9 @@ impl Renderer {
                 }
                 TabActivity::Succeeded => Some(Role::Ok.at(&theme, (0.92 * alpha) as f32)),
                 TabActivity::Failed => Some(Role::Err.at(&theme, (0.95 * alpha) as f32)),
-                TabActivity::Idle => None,
+                TabActivity::Idle => item
+                    .accent_color
+                    .map(|c| crate::elements::kit::with_alpha(c, (0.90 * alpha) as f32)),
             };
             if let Some(col) = dot_col {
                 let ds = (5.0 * s).max(5.0);
@@ -3790,6 +3796,25 @@ impl Renderer {
                 }
             }
 
+            if let Some(col) = item.accent_color
+                && rect.w > 24.0 * s
+            {
+                let bar_a = if item.active { 0.95 } else { 0.55 } * raw_alpha;
+                let bar_h = (2.5 * s).max(2.0);
+                kit.panel(
+                    crate::elements::kit::Rect {
+                        x: rect.x + 10.0 * s,
+                        y: rect.y + 1.0 * scale,
+                        w: (rect.w - 20.0 * s).max(4.0),
+                        h: bar_h,
+                    },
+                    bar_h * 0.5,
+                    crate::elements::kit::with_alpha(col, bar_a),
+                    0,
+                    0.0,
+                );
+            }
+
             let mut text_x = rect.x + 11.0 * s;
             let dot_color = match item.activity {
                 TabActivity::Running | TabActivity::Progress(_) => {
@@ -3797,7 +3822,9 @@ impl Renderer {
                 }
                 TabActivity::Succeeded => Some(Role::Ok.at(&theme, 0.92 * alpha)),
                 TabActivity::Failed => Some(Role::Err.at(&theme, 0.95 * alpha)),
-                TabActivity::Idle => None,
+                TabActivity::Idle => item
+                    .accent_color
+                    .map(|c| crate::elements::kit::with_alpha(c, 0.90 * alpha)),
             };
             if let Some(dot_col) = dot_color
                 && rect.w > 24.0 * s

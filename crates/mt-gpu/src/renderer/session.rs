@@ -758,16 +758,47 @@ impl Renderer {
     /// Spawns a Windows session with an optional explicit shell executable/command override.
     #[cfg(windows)]
     pub fn start_session_with_shell(&mut self, shell: Option<&str>) {
+        self.start_session_with_shell_in(shell, None);
+    }
+
+    /// Spawns a Windows session with optional shell override and inherited working directory
+    /// filtered by `shell.working_directory` policy.
+    #[cfg(windows)]
+    pub fn start_session_with_shell_in(
+        &mut self,
+        shell: Option<&str>,
+        inherited_cwd: Option<&std::path::Path>,
+    ) {
+        let cwd = self.session_start_dir(inherited_cwd);
+        self.spawn_windows_shell_resolved(shell, cwd.as_deref());
+    }
+
+    /// Spawns a Windows session at an exact working directory (bypassing `shell.working_directory`
+    /// policy, for session/workspace restore).
+    #[cfg(windows)]
+    pub fn start_session_with_shell_at(
+        &mut self,
+        shell: Option<&str>,
+        exact_cwd: &std::path::Path,
+    ) {
+        self.spawn_windows_shell_resolved(shell, Some(exact_cwd));
+    }
+
+    #[cfg(windows)]
+    fn spawn_windows_shell_resolved(
+        &mut self,
+        shell: Option<&str>,
+        cwd: Option<&std::path::Path>,
+    ) {
         if self.session.is_some() {
             return;
         }
-        let cwd = self.session_start_dir(None);
         let spawned_at = self.win_size();
         let shell_os = shell
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(std::ffi::OsStr::new);
-        let result = Session::spawn_with_shell(spawned_at, self.theme, cwd.as_deref(), shell_os);
+        let result = Session::spawn_with_shell(spawned_at, self.theme, cwd, shell_os);
         self.adopt_spawned_session(result, spawned_at);
     }
 
@@ -964,7 +995,12 @@ impl Renderer {
             .as_text()
             .unwrap_or_default()
             .to_string();
+        #[cfg(not(windows))]
         let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+        #[cfg(windows)]
+        let home = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(std::path::PathBuf::from);
         SessionStartPlan {
             policy,
             inherited: inherited.map(std::path::Path::to_path_buf),

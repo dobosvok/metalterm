@@ -325,6 +325,7 @@ pub struct WinTabItem {
     pub title: String,
     pub active: bool,
     pub activity: TabActivity,
+    pub accent_color: Option<u32>,
 }
 
 /// Interactive hit target within the Windows header tab strip (device pixels).
@@ -373,6 +374,7 @@ pub struct WinPopupItem {
     pub enabled: bool,
     pub separator_before: bool,
     pub accent_dot: bool,
+    pub dot_color: Option<u32>,
 }
 
 #[cfg(windows)]

@@ -5,10 +5,12 @@ use std::cell::RefCell;
 
 pub mod clipboard;
 pub mod keys;
+pub mod notify;
 pub mod panes;
 pub mod settings_window;
 pub mod swapchain;
 pub mod window;
+pub mod workspace;
 
 use std::collections::VecDeque;
 use std::rc::Rc;
@@ -16,7 +18,7 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use mt_gpu::{Cadence, GpuContext};
-use windows::Win32::Foundation::{HMODULE, HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{HMODULE, HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DwmExtendFrameIntoClientArea,
     DwmSetWindowAttribute,
@@ -92,28 +94,17 @@ fn configure_window_frame(hwnd: HWND) {
     }
 }
 
-fn spawn_window_result(
-    initial_tab: Option<panes::WinTab>,
-    pos: Option<(i32, i32)>,
-    shell: Option<&str>,
-) -> Result<HWND, String> {
-    let (hinstance, class_name, ctx) = APP_RUNTIME.with(|slot| {
+fn runtime_credentials() -> Result<(HMODULE, HSTRING, Rc<GpuContext>), String> {
+    APP_RUNTIME.with(|slot| {
         let borrow = slot.borrow();
         let rt = borrow
             .as_ref()
             .ok_or_else(|| "Windows runtime not initialized".to_owned())?;
-        Ok::<_, String>((rt.hinstance, rt.class_name.clone(), Rc::clone(&rt.ctx)))
-    })?;
+        Ok((rt.hinstance, rt.class_name.clone(), Rc::clone(&rt.ctx)))
+    })
+}
 
-    let (hwnd, maximized) = window::create_main_window(
-        hinstance,
-        PCWSTR(class_name.as_ptr()),
-        ctx,
-        initial_tab,
-        pos,
-        shell,
-    )?;
-
+fn finish_spawned_window(hwnd: HWND, maximized: bool) -> HWND {
     APP_RUNTIME.with(|slot| {
         if let Some(rt) = slot.borrow_mut().as_mut() {
             rt.windows.push(hwnd);
@@ -131,7 +122,35 @@ fn spawn_window_result(
         let _ = ShowWindow(hwnd, if maximized { SW_SHOWMAXIMIZED } else { SW_SHOW });
         let _ = SetForegroundWindow(hwnd);
     }
-    Ok(hwnd)
+    hwnd
+}
+
+fn spawn_window_result(
+    initial_tab: Option<panes::WinTab>,
+    pos: Option<(i32, i32)>,
+    shell: Option<&str>,
+) -> Result<HWND, String> {
+    let (hinstance, class_name, ctx) = runtime_credentials()?;
+    let (hwnd, maximized) = window::create_main_window(
+        hinstance,
+        PCWSTR(class_name.as_ptr()),
+        ctx,
+        initial_tab,
+        pos,
+        shell,
+    )?;
+    Ok(finish_spawned_window(hwnd, maximized))
+}
+
+fn spawn_restored_window(saved: workspace::SavedWindow) -> Result<HWND, String> {
+    let (hinstance, class_name, ctx) = runtime_credentials()?;
+    let (hwnd, maximized) = window::create_restored_window(
+        hinstance,
+        PCWSTR(class_name.as_ptr()),
+        ctx,
+        saved,
+    )?;
+    Ok(finish_spawned_window(hwnd, maximized))
 }
 
 pub(crate) fn spawn_window(
@@ -145,6 +164,58 @@ pub(crate) fn spawn_window(
             eprintln!("metalterm: spawn_window failed: {err}");
             None
         }
+    }
+}
+
+pub(crate) fn window_count() -> usize {
+    APP_RUNTIME.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .map_or(0, |rt| rt.windows.len())
+    })
+}
+
+fn all_windows_snapshot() -> Vec<HWND> {
+    APP_RUNTIME.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .map_or_else(Vec::new, |rt| rt.windows.clone())
+    })
+}
+
+pub(crate) fn find_tab_drop_target(source_hwnd: HWND, screen_pt: POINT) -> Option<HWND> {
+    all_windows_snapshot()
+        .into_iter()
+        .rev()
+        .find(|&hwnd| hwnd != source_hwnd && window::is_point_in_tab_bar(hwnd, screen_pt))
+}
+
+pub(crate) fn dock_tab_into_window_at(
+    source_hwnd: HWND,
+    screen_pt: POINT,
+    tab: panes::WinTab,
+) -> Result<(), panes::WinTab> {
+    let Some(target) = find_tab_drop_target(source_hwnd, screen_pt) else {
+        return Err(tab);
+    };
+    window::accept_dropped_tab(target, screen_pt, tab)?;
+    unsafe {
+        let _ = SetForegroundWindow(target);
+    }
+    Ok(())
+}
+
+pub(crate) fn save_all_windows_workspace() {
+    if !workspace::restore_enabled() {
+        workspace::clear_saved_workspace();
+        return;
+    }
+    let windows: Vec<workspace::SavedWindow> = all_windows_snapshot()
+        .into_iter()
+        .filter_map(window::snapshot_window)
+        .collect();
+    if !windows.is_empty() {
+        workspace::save_workspace(&workspace::SavedWorkspace { windows });
     }
 }
 
@@ -363,7 +434,23 @@ pub fn run() {
         });
     });
 
-    if let Err(err) = spawn_window_result(None, None, None) {
+    let restored_ok = if workspace::restore_enabled()
+        && let Some(saved) = workspace::load_workspace()
+    {
+        let mut count = 0usize;
+        for win in saved.windows {
+            if spawn_restored_window(win).is_ok() {
+                count += 1;
+            }
+        }
+        count > 0
+    } else {
+        false
+    };
+
+    if !restored_ok
+        && let Err(err) = spawn_window_result(None, None, None)
+    {
         APP_RUNTIME.with(|slot| *slot.borrow_mut() = None);
         show_fatal("Metalterm — Window Creation Error", &err);
         unsafe { CoUninitialize() };
