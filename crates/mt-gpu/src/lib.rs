@@ -46,7 +46,7 @@ pub use renderer::InitialSessionSpawnGate;
 #[cfg(not(target_os = "macos"))]
 pub use renderer::set_main_thread_dispatcher;
 #[cfg(windows)]
-pub use renderer::{WinCaptionButton, WinPopupItem, WinTabHit, WinTabItem};
+pub use renderer::{WinCaptionButton, WinConfirmResult, WinPopupItem, WinTabHit, WinTabItem};
 pub use renderer::{
     HeaderInsets, PendingSession, Present, PromptClickCandidate, Renderer, RendererError,
     ResizeState, SecondaryClickAction, SelectionMove, TabActivity, TabActivitySnapshot, rgb_bytes,

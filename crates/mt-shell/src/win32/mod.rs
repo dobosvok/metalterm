@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use mt_gpu::{Cadence, GpuContext};
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{HMODULE, HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DwmExtendFrameIntoClientArea,
     DwmSetWindowAttribute,
@@ -28,9 +28,11 @@ use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerforma
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, IDC_IBEAM, LoadCursorW, MB_ICONERROR, MB_OK, MSG, MWMO_INPUTAVAILABLE,
-    MessageBoxW, MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW, PostMessageW, QS_ALLINPUT,
-    RegisterClassExW, SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    DispatchMessageW, GetSystemMetrics, HICON, IDC_IBEAM, IDI_APPLICATION, IMAGE_ICON,
+    LR_DEFAULTCOLOR, LoadCursorW, LoadIconW, LoadImageW, MB_ICONERROR, MB_OK, MSG,
+    MWMO_INPUTAVAILABLE, MessageBoxW, MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW,
+    PostMessageW, QS_ALLINPUT, RegisterClassExW, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON,
+    SW_SHOW, SW_SHOWMAXIMIZED, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
     SWP_NOZORDER, SetWindowPos, ShowWindow, TranslateMessage, WM_QUIT, WNDCLASSEXW,
 };
 use windows_core::{BOOL, HSTRING, PCWSTR};
@@ -115,6 +117,30 @@ fn display_frame_interval() -> f64 {
     1.0 / 60.0
 }
 
+pub(super) fn load_app_icon(hinstance: HMODULE, small: bool) -> HICON {
+    let (cx, cy) = unsafe {
+        if small {
+            (GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON))
+        } else {
+            (GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON))
+        }
+    };
+    let handle = unsafe {
+        LoadImageW(
+            Some(hinstance.into()),
+            PCWSTR(1 as *const u16),
+            IMAGE_ICON,
+            cx,
+            cy,
+            LR_DEFAULTCOLOR,
+        )
+    };
+    match handle {
+        Ok(h) if !h.is_invalid() => HICON(h.0),
+        _ => unsafe { LoadIconW(None, IDI_APPLICATION) }.unwrap_or_default(),
+    }
+}
+
 fn show_fatal(title: &str, message: &str) {
     let log_path = std::env::temp_dir().join("metalterm-error.log");
     let _ = std::fs::write(&log_path, format!("{title}\n{message}\n"));
@@ -184,6 +210,8 @@ pub fn run() {
         style: Default::default(),
         lpfnWndProc: Some(window::wnd_proc),
         hInstance: hinstance.into(),
+        hIcon: load_app_icon(hinstance, false),
+        hIconSm: load_app_icon(hinstance, true),
         hCursor: cursor,
         lpszClassName: PCWSTR(class_name.as_ptr()),
         ..Default::default()
@@ -194,8 +222,12 @@ pub fn run() {
         return;
     }
 
-    let hwnd = match window::create_main_window(hinstance, PCWSTR(class_name.as_ptr()), Rc::clone(&ctx)) {
-        Ok(hwnd) => hwnd,
+    let (hwnd, maximized) = match window::create_main_window(
+        hinstance,
+        PCWSTR(class_name.as_ptr()),
+        Rc::clone(&ctx),
+    ) {
+        Ok(res) => res,
         Err(err) => {
             show_fatal("Metalterm — Window Creation Error", &err);
             unsafe { CoUninitialize() };
@@ -243,7 +275,7 @@ pub fn run() {
     let _ = window::tick_hwnd(hwnd);
     unsafe {
         let _ = ValidateRect(Some(hwnd), None);
-        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = ShowWindow(hwnd, if maximized { SW_SHOWMAXIMIZED } else { SW_SHOW });
     }
 
     let frame_interval = display_frame_interval();

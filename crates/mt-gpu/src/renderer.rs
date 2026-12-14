@@ -397,6 +397,26 @@ struct WinPopupMenu {
     animating: bool,
 }
 
+/// Outcome returned when clicking or pressing keys inside the Windows close-confirmation sheet.
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WinConfirmResult {
+    Confirm,
+    Cancel,
+}
+
+#[cfg(windows)]
+#[derive(Clone, Debug)]
+struct WinConfirmDialog {
+    title: String,
+    detail: String,
+    confirm_label: String,
+    opened_at: f64,
+    animating: bool,
+    focused_confirm: bool,
+    hovered: Option<WinConfirmResult>,
+}
+
 /// One allocation-free activity edge. `revision` changes when the visible state changes
 /// or when a new completion deliberately republishes the same result. `completion_epoch`
 /// identifies the authoritative OSC 133 D result independently of temporary progress
@@ -2211,6 +2231,8 @@ pub struct Renderer {
     win_tab_motion: WinTabMotion,
     #[cfg(windows)]
     win_popup: Option<WinPopupMenu>,
+    #[cfg(windows)]
+    win_confirm: Option<WinConfirmDialog>,
     #[cfg(windows)]
     win_caption_hover: Option<WinCaptionButton>,
     #[cfg(windows)]

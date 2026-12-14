@@ -5,12 +5,12 @@ use std::rc::Rc;
 use mt_core::{Button, MouseEvent, MouseModifiers, settings::BellMode};
 use mt_gpu::{
     Cadence, GpuContext, OverlayKind, Present, Renderer, SecondaryClickAction, ShellAction,
-    WinCaptionButton, WinPopupItem, WinTabHit, WinTabItem,
+    WinCaptionButton, WinConfirmResult, WinPopupItem, WinTabHit, WinTabItem,
 };
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, ScreenToClient,
-    ValidateRect,
+    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect, MonitorFromWindow,
+    ScreenToClient, ValidateRect,
 };
 use windows::Win32::System::Diagnostics::Debug::MessageBeep;
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
@@ -29,20 +29,20 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DestroyWindow, EnableMenuItem, GetClientRect,
-    GetSystemMenu, GetWindowLongPtrW, GWLP_USERDATA, HTCAPTION, HTCLIENT, HTCLOSE, HTMAXBUTTON,
-    HTMINBUTTON, HTTOP, HTTOPLEFT, HTTOPRIGHT, IDC_ARROW, IDC_HAND, IDC_IBEAM, IsZoomed, KillTimer,
-    LoadCursorW, MF_BYCOMMAND, MF_ENABLED, MF_GRAYED, NCCALCSIZE_PARAMS, PostMessageW,
-    PostQuitMessage, SC_MAXIMIZE, SC_MINIMIZE, SC_MOVE, SC_RESTORE, SC_SIZE, SM_CXPADDEDBORDER,
-    SM_CYSIZEFRAME, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
-    SWP_NOACTIVATE, SWP_NOZORDER, SetCursor, SetTimer, SetWindowLongPtrW, SetWindowPos,
-    SetWindowTextW, ShowWindow, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, WHEEL_DELTA,
-    WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES,
-    WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION,
-    WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCACTIVATE, WM_NCCALCSIZE,
-    WM_NCCREATE, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMOUSEMOVE, WM_NCRBUTTONUP,
-    WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SIZE, WM_SYSCOMMAND,
-    WM_SYSKEYDOWN, WM_TIMER,
+    GetSystemMenu, GetWindowLongPtrW, GetWindowPlacement, GWLP_USERDATA, HTCAPTION, HTCLIENT,
+    HTCLOSE, HTMAXBUTTON, HTMINBUTTON, HTTOP, HTTOPLEFT, HTTOPRIGHT, IDC_ARROW, IDC_HAND,
+    IDC_IBEAM, IsZoomed, KillTimer, LoadCursorW, MF_BYCOMMAND, MF_ENABLED, MF_GRAYED,
+    NCCALCSIZE_PARAMS, PostMessageW, PostQuitMessage, SC_MAXIMIZE, SC_MINIMIZE, SC_MOVE,
+    SC_RESTORE, SC_SIZE, SM_CXPADDEDBORDER, SM_CYSIZEFRAME, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE,
+    SW_SHOW, SW_SHOWMAXIMIZED, SWP_NOACTIVATE, SWP_NOZORDER, SetCursor, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    TrackPopupMenu, WHEEL_DELTA, WINDOWPLACEMENT, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE,
+    WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE,
+    WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KILLFOCUS,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCCREATE, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP,
+    WM_NCMOUSEMOVE, WM_NCRBUTTONUP, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR,
+    WM_SETFOCUS, WM_SIZE, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_TIMER,
 };
 use windows_core::{HSTRING, PCWSTR};
 
@@ -118,6 +118,118 @@ struct WinTabDragState {
     dragging: bool,
 }
 
+#[derive(Clone, Copy, Debug)]
+enum PendingWinClose {
+    Tab(usize),
+    OtherTabs(usize),
+    TabsToRight(usize),
+    Window,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct WindowPlacementState {
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    maximized: bool,
+}
+
+fn window_state_path() -> Option<std::path::PathBuf> {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("USERPROFILE")
+                .map(|u| std::path::PathBuf::from(u).join("AppData").join("Local"))
+        })?;
+    Some(base.join("metalterm").join("window.state"))
+}
+
+fn save_window_placement(hwnd: HWND) {
+    let Some(path) = window_state_path() else {
+        return;
+    };
+    let mut wp = WINDOWPLACEMENT {
+        length: size_of::<WINDOWPLACEMENT>() as u32,
+        ..Default::default()
+    };
+    if unsafe { GetWindowPlacement(hwnd, &mut wp) }.is_err() {
+        return;
+    }
+    let r = wp.rcNormalPosition;
+    let w = r.right - r.left;
+    let h = r.bottom - r.top;
+    if w < 320 || h < 200 {
+        return;
+    }
+    let maximized = wp.showCmd == SW_SHOWMAXIMIZED.0 as u32;
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let body = format!(
+        "x={}\ny={}\nw={w}\nh={h}\nmaximized={maximized}\n",
+        r.left, r.top
+    );
+    let _ = std::fs::write(path, body);
+}
+
+fn load_window_placement() -> Option<WindowPlacementState> {
+    let path = window_state_path()?;
+    let raw = std::fs::read_to_string(path).ok()?;
+    let mut x = None;
+    let mut y = None;
+    let mut w = None;
+    let mut h = None;
+    let mut maximized = false;
+    for line in raw.lines() {
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let v = v.trim();
+        match k.trim() {
+            "x" => x = v.parse::<i32>().ok(),
+            "y" => y = v.parse::<i32>().ok(),
+            "w" => w = v.parse::<i32>().ok(),
+            "h" => h = v.parse::<i32>().ok(),
+            "maximized" => maximized = v == "true",
+            _ => {}
+        }
+    }
+    let (mut x, mut y, mut w, mut h) = (x?, y?, w?, h?);
+    if w < 320 || h < 200 {
+        return None;
+    }
+    let rc = RECT {
+        left: x,
+        top: y,
+        right: x + w,
+        bottom: y + h,
+    };
+    let mon = unsafe { MonitorFromRect(&rc, MONITOR_DEFAULTTONEAREST) };
+    if !mon.is_invalid() {
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if unsafe { GetMonitorInfoW(mon, &mut info) }.as_bool() {
+            let work = info.rcWork;
+            let work_w = (work.right - work.left).max(320);
+            let work_h = (work.bottom - work.top).max(200);
+            w = w.min(work_w);
+            h = h.min(work_h);
+            x = x.clamp(work.left, work.right - w);
+            y = y.clamp(work.top, work.bottom - h);
+        }
+    }
+    Some(WindowPlacementState {
+        x,
+        y,
+        w,
+        h,
+        maximized,
+    })
+}
+
 pub struct WindowState {
     hwnd: HWND,
     ctx: Rc<GpuContext>,
@@ -142,6 +254,7 @@ pub struct WindowState {
     hovered_caption: Option<WinCaptionButton>,
     pressed_caption: Option<WinCaptionButton>,
     hovered_popup_item: bool,
+    hovered_confirm_btn: bool,
     tracking_mouse: bool,
     tracking_nc_mouse: bool,
     window_active: bool,
@@ -154,6 +267,7 @@ pub struct WindowState {
     tab_drag: Option<WinTabDragState>,
     middle_close_tab: Option<usize>,
     popup_tab_index: Option<usize>,
+    pending_close: Option<PendingWinClose>,
     popup_shells: Vec<String>,
     wheel_accum: i32,
     in_size_move: bool,
@@ -178,9 +292,10 @@ fn shell_display_label(shell: Option<&str>) -> String {
         .into_iter()
         .find(|p| p.command.eq_ignore_ascii_case(&target))
     {
-        return prof.label.to_owned();
+        return prof.label;
     }
-    let leaf = target.rsplit(['/', '\\']).next().unwrap_or(&target);
+    let first_tok = target.split_whitespace().next().unwrap_or(&target);
+    let leaf = first_tok.rsplit(['/', '\\']).next().unwrap_or(first_tok);
     let stem = leaf
         .strip_suffix(".exe")
         .or_else(|| leaf.strip_suffix(".EXE"))
@@ -192,6 +307,12 @@ fn shell_display_label(shell: Option<&str>) -> String {
     } else if stem.eq_ignore_ascii_case("cmd") {
         "Command Prompt".to_owned()
     } else if stem.eq_ignore_ascii_case("wsl") {
+        if let Some((_, distro)) = target.split_once("-d ") {
+            let d = distro.trim().trim_matches('"');
+            if !d.is_empty() {
+                return format!("WSL: {d}");
+            }
+        }
         "WSL".to_owned()
     } else if stem.is_empty() {
         "Terminal".to_owned()
@@ -244,6 +365,7 @@ impl WindowState {
             hovered_caption: None,
             pressed_caption: None,
             hovered_popup_item: false,
+            hovered_confirm_btn: false,
             tracking_mouse: false,
             tracking_nc_mouse: false,
             window_active: true,
@@ -256,6 +378,7 @@ impl WindowState {
             tab_drag: None,
             middle_close_tab: None,
             popup_tab_index: None,
+            pending_close: None,
             popup_shells: Vec::new(),
             wheel_accum: 0,
             in_size_move: false,
@@ -312,6 +435,7 @@ impl WindowState {
                 let was_active = idx == self.active;
                 self.tabs[idx].close_session();
                 if self.tabs.len() == 1 {
+                    save_window_placement(self.hwnd);
                     let _ = unsafe { DestroyWindow(self.hwnd) };
                     return false;
                 }
@@ -530,6 +654,141 @@ impl WindowState {
         }
     }
 
+    fn force_close_window(&mut self) {
+        save_window_placement(self.hwnd);
+        for tab in &mut self.tabs {
+            tab.close_session();
+        }
+        let _ = unsafe { DestroyWindow(self.hwnd) };
+    }
+
+    fn close_confirm_prompt(&self, action: PendingWinClose) -> Option<(String, String, String)> {
+        use mt_core::CloseRisk;
+        use mt_core::settings::ConfirmCloseMode;
+
+        let indices: Vec<usize> = match action {
+            PendingWinClose::Tab(idx) => {
+                if idx >= self.tabs.len() {
+                    return None;
+                }
+                vec![idx]
+            }
+            PendingWinClose::OtherTabs(keep) => (0..self.tabs.len()).filter(|&i| i != keep).collect(),
+            PendingWinClose::TabsToRight(keep) => (keep + 1..self.tabs.len()).collect(),
+            PendingWinClose::Window => (0..self.tabs.len()).collect(),
+        };
+        if indices.is_empty() {
+            return None;
+        }
+
+        let is_single_tab_window =
+            matches!(action, PendingWinClose::Tab(_)) && self.tabs.len() == 1;
+        let (title, button, verb) = match action {
+            PendingWinClose::Tab(_) if !is_single_tab_window => {
+                ("Close Tab?", "Close Tab", "Closing the tab")
+            }
+            PendingWinClose::OtherTabs(_) => (
+                "Close Other Tabs?",
+                "Close Other Tabs",
+                "Closing the other tabs",
+            ),
+            PendingWinClose::TabsToRight(_) => (
+                "Close Tabs to the Right?",
+                "Close Tabs to the Right",
+                "Closing those tabs",
+            ),
+            PendingWinClose::Tab(_) | PendingWinClose::Window => {
+                ("Close Window?", "Close Window", "Closing the window")
+            }
+        };
+
+        let mut any_always = false;
+        let mut first_risk: Option<CloseRisk> = None;
+        for &i in &indices {
+            let tab = &self.tabs[i];
+            match tab.confirm_close_mode() {
+                ConfirmCloseMode::Never => continue,
+                ConfirmCloseMode::Always => {
+                    any_always = true;
+                }
+                ConfirmCloseMode::Running => {
+                    let risk = tab.close_risk();
+                    if risk != CloseRisk::Safe && first_risk.is_none() {
+                        first_risk = Some(risk);
+                    }
+                }
+            }
+        }
+
+        if let Some(risk) = first_risk {
+            let detail = match risk {
+                CloseRisk::Running(Some(name)) => {
+                    format!("{name} is still running. {verb} will terminate it.")
+                }
+                CloseRisk::Running(None) => {
+                    format!("A process is still running. {verb} will terminate it.")
+                }
+                CloseRisk::UnknownAlive => format!(
+                    "Metalterm could not verify that the terminal is idle. {verb} may terminate a running process."
+                ),
+                CloseRisk::Safe => unreachable!(),
+            };
+            return Some((title.to_owned(), detail, button.to_owned()));
+        }
+
+        let any_running_policy = indices
+            .iter()
+            .any(|&i| self.tabs[i].confirm_close_mode() == ConfirmCloseMode::Running);
+        if indices.len() > 1 && any_running_policy {
+            let detail = format!(
+                "This action will close {} open tabs and terminate their terminal sessions.",
+                indices.len()
+            );
+            return Some((title.to_owned(), detail, button.to_owned()));
+        }
+
+        if any_always {
+            let detail = if indices.len() == 1 {
+                format!("{verb} will terminate its terminal session.")
+            } else {
+                format!("{verb} will terminate all terminal sessions in them.")
+            };
+            return Some((title.to_owned(), detail, button.to_owned()));
+        }
+
+        None
+    }
+
+    fn request_close(&mut self, action: PendingWinClose, now: f64) {
+        if let Some((title, detail, btn)) = self.close_confirm_prompt(action) {
+            self.cancel_tab_drag(now, true);
+            self.cancel_plus_press(now);
+            self.middle_close_tab = None;
+            self.hovered_popup_item = false;
+            self.hovered_confirm_btn = false;
+            self.pending_close = Some(action);
+            self.active_mut().open_win_confirm(title, detail, btn, now);
+        } else {
+            self.perform_close_action(action, now);
+        }
+    }
+
+    fn perform_close_action(&mut self, action: PendingWinClose, now: f64) {
+        match action {
+            PendingWinClose::Tab(idx) => self.close_tab_at(idx, now),
+            PendingWinClose::OtherTabs(keep) => self.close_other_tabs(keep, now),
+            PendingWinClose::TabsToRight(keep) => self.close_tabs_to_right(keep, now),
+            PendingWinClose::Window => self.force_close_window(),
+        }
+    }
+
+    fn execute_pending_close(&mut self, now: f64) {
+        self.hovered_confirm_btn = false;
+        if let Some(action) = self.pending_close.take() {
+            self.perform_close_action(action, now);
+        }
+    }
+
     fn close_tab_at(&mut self, idx: usize, now: f64) {
         if idx >= self.tabs.len() {
             return;
@@ -540,11 +799,11 @@ impl WindowState {
         self.active_mut().close_win_popup(now);
         let closed_title = self.tab_title_at(idx);
         let was_active = idx == self.active;
-        self.tabs[idx].close_session();
         if self.tabs.len() == 1 {
-            let _ = unsafe { DestroyWindow(self.hwnd) };
+            self.force_close_window();
             return;
         }
+        self.tabs[idx].close_session();
         self.tabs.remove(idx);
         if idx < self.tab_labels.len() {
             self.tab_labels.remove(idx);
@@ -629,7 +888,7 @@ impl WindowState {
     }
 
     fn close_active_tab(&mut self, now: f64) {
-        self.close_tab_at(self.active, now);
+        self.request_close(PendingWinClose::Tab(self.active), now);
     }
 
     fn handle_popup_command(&mut self, id: u32, now: f64) {
@@ -650,15 +909,15 @@ impl WindowState {
             }
             CMD_TAB_CLOSE => {
                 let idx = popup_tab.unwrap_or(self.active);
-                self.close_tab_at(idx, now);
+                self.request_close(PendingWinClose::Tab(idx), now);
             }
             CMD_TAB_CLOSE_OTHERS => {
                 let idx = popup_tab.unwrap_or(self.active);
-                self.close_other_tabs(idx, now);
+                self.request_close(PendingWinClose::OtherTabs(idx), now);
             }
             CMD_TAB_CLOSE_RIGHT => {
                 let idx = popup_tab.unwrap_or(self.active);
-                self.close_tabs_to_right(idx, now);
+                self.request_close(PendingWinClose::TabsToRight(idx), now);
             }
             id if id >= CMD_SHELL_BASE => {
                 if let Some(cmd) = self.popup_shells.get((id - CMD_SHELL_BASE) as usize).cloned() {
@@ -1025,6 +1284,23 @@ impl WindowState {
         let now = current_time();
         let (x, y) = Self::point_from_lparam(lparam);
 
+        if self.active().win_confirm_open() {
+            if pressed && button == Button::Left {
+                match self
+                    .active_mut()
+                    .win_confirm_click([f64::from(x), f64::from(y)], now)
+                {
+                    Some(WinConfirmResult::Confirm) => self.execute_pending_close(now),
+                    Some(WinConfirmResult::Cancel) => {
+                        self.pending_close = None;
+                        self.hovered_confirm_btn = false;
+                    }
+                    None => {}
+                }
+            }
+            return;
+        }
+
         if !pressed && button == Button::Left && self.plus_menu_opened {
             self.plus_menu_opened = false;
             if self.active().win_popup_open()
@@ -1134,7 +1410,7 @@ impl WindowState {
                                 unsafe { SetCapture(self.hwnd) };
                             }
                         }
-                        WinTabHit::Close(idx) => self.close_tab_at(idx, now),
+                        WinTabHit::Close(idx) => self.request_close(PendingWinClose::Tab(idx), now),
                         WinTabHit::NewTab => {
                             self.plus_press_start = Some(now);
                             self.plus_menu_opened = false;
@@ -1231,7 +1507,7 @@ impl WindowState {
                     self.active().win_tab_hit_test([f64::from(x), f64::from(y)]),
                     Some(WinTabHit::Tab(h) | WinTabHit::Close(h)) if h == idx
                 ) {
-                    self.close_tab_at(idx, now);
+                    self.request_close(PendingWinClose::Tab(idx), now);
                 }
                 return;
             }
@@ -1271,6 +1547,25 @@ impl WindowState {
             if unsafe { TrackMouseEvent(&mut tme) }.is_ok() {
                 self.tracking_mouse = true;
             }
+        }
+
+        if self.active().win_confirm_open() {
+            if self.hovered_caption.is_some() {
+                self.hovered_caption = None;
+                self.active_mut().set_win_caption_hover(None, now);
+            }
+            if self.hovered_settings_button {
+                self.hovered_settings_button = false;
+                self.active_mut().set_settings_button_hovered(false, now);
+            }
+            if self.hovered_tab.is_some() {
+                self.hovered_tab = None;
+                self.active_mut().set_win_tab_hover(None, now);
+            }
+            self.hovered_confirm_btn = self
+                .active_mut()
+                .win_confirm_pointer_move([f64::from(x), f64::from(y)], now);
+            return;
         }
 
         if self.active().win_popup_open() {
@@ -1423,6 +1718,10 @@ impl WindowState {
         let _ = unsafe { ScreenToClient(self.hwnd, &mut pt) };
         let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as i32;
 
+        if self.active().win_confirm_open() {
+            return;
+        }
+
         if self.active().win_popup_open() {
             self.hovered_popup_item = false;
             self.active_mut().close_win_popup(now);
@@ -1482,6 +1781,20 @@ impl WindowState {
         let now = current_time();
         let mods = current_modifiers();
         self.suppress_next_char = false;
+
+        if self.active().win_confirm_open() {
+            self.suppress_next_char = true;
+            if let Some(res) = self.active_mut().win_confirm_key(vk, now) {
+                match res {
+                    WinConfirmResult::Confirm => self.execute_pending_close(now),
+                    WinConfirmResult::Cancel => {
+                        self.pending_close = None;
+                        self.hovered_confirm_btn = false;
+                    }
+                }
+            }
+            return true;
+        }
 
         if self.active().win_popup_open() {
             if let Some(action) = self.active_mut().win_popup_key(vk, now) {
@@ -1570,7 +1883,7 @@ impl WindowState {
         };
 
         let now = current_time();
-        if self.active().win_popup_open() {
+        if self.active().win_confirm_open() || self.active().win_popup_open() {
             return;
         }
         if self.active().overlay_has_focus() {
@@ -1745,7 +2058,8 @@ impl WindowState {
                 let header_h = self.active().win_header_height();
                 if pt.y >= 0 && f64::from(pt.y) < header_h {
                     let c_pt = [f64::from(pt.x), f64::from(pt.y)];
-                    if self.active().win_popup_open()
+                    if self.active().win_confirm_open()
+                        || self.active().win_popup_open()
                         || self.active().overlay_kind() != OverlayKind::None
                     {
                         return Some(LRESULT(HTCLIENT as isize));
@@ -2075,7 +2389,13 @@ impl WindowState {
             }
             WM_SETCURSOR => {
                 if (lparam.0 as u32 & 0xFFFF) == 1 {
-                    let cursor_id = if self.active().win_popup_open() {
+                    let cursor_id = if self.active().win_confirm_open() {
+                        if self.hovered_confirm_btn {
+                            IDC_HAND
+                        } else {
+                            IDC_ARROW
+                        }
+                    } else if self.active().win_popup_open() {
                         if self.hovered_popup_item {
                             IDC_HAND
                         } else {
@@ -2120,6 +2440,7 @@ impl WindowState {
                 for tab in &mut self.tabs {
                     tab.set_live_resizing(false);
                 }
+                save_window_placement(self.hwnd);
                 self.active_mut().pacer.wake_once(current_time());
                 Some(LRESULT(0))
             }
@@ -2181,10 +2502,8 @@ impl WindowState {
                 Some(LRESULT(0))
             }
             WM_CLOSE => {
-                for tab in &mut self.tabs {
-                    tab.close_session();
-                }
-                let _ = unsafe { DestroyWindow(self.hwnd) };
+                let now = current_time();
+                self.request_close(PendingWinClose::Window, now);
                 Some(LRESULT(0))
             }
             WM_DESTROY => {
@@ -2236,7 +2555,18 @@ pub fn create_main_window(
     hinstance: windows::Win32::Foundation::HMODULE,
     class_name: PCWSTR,
     ctx: Rc<GpuContext>,
-) -> Result<HWND, String> {
+) -> Result<(HWND, bool), String> {
+    let placement = load_window_placement();
+    let (init_x, init_y, init_w, init_h, maximized) = match placement {
+        Some(p) => (p.x, p.y, p.w, p.h, p.maximized),
+        None => (
+            windows::Win32::UI::WindowsAndMessaging::CW_USEDEFAULT,
+            windows::Win32::UI::WindowsAndMessaging::CW_USEDEFAULT,
+            1160,
+            760,
+            false,
+        ),
+    };
     let title = HSTRING::from("Metalterm");
     let hwnd = unsafe {
         CreateWindowExW(
@@ -2246,10 +2576,10 @@ pub fn create_main_window(
             windows::Win32::UI::WindowsAndMessaging::WS_OVERLAPPEDWINDOW
                 | windows::Win32::UI::WindowsAndMessaging::WS_CLIPCHILDREN
                 | windows::Win32::UI::WindowsAndMessaging::WS_CLIPSIBLINGS,
-            windows::Win32::UI::WindowsAndMessaging::CW_USEDEFAULT,
-            windows::Win32::UI::WindowsAndMessaging::CW_USEDEFAULT,
-            1160,
-            760,
+            init_x,
+            init_y,
+            init_w,
+            init_h,
             None,
             None,
             Some(hinstance.into()),
@@ -2259,7 +2589,14 @@ pub fn create_main_window(
     .map_err(|e| format!("CreateWindowExW: {e}"))?;
 
     let state = match WindowState::new(hwnd, ctx) {
-        Ok(state) => state,
+        Ok(mut state) => {
+            if maximized {
+                for tab in &mut state.tabs {
+                    tab.set_win_maximized(true, current_time());
+                }
+            }
+            state
+        }
         Err(err) => {
             let _ = unsafe { DestroyWindow(hwnd) };
             return Err(err);
@@ -2270,7 +2607,7 @@ pub fn create_main_window(
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw as isize);
         DragAcceptFiles(hwnd, true);
     }
-    Ok(hwnd)
+    Ok((hwnd, maximized))
 }
 
 pub fn tick_hwnd(hwnd: HWND) -> (Cadence, bool) {

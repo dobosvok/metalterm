@@ -525,8 +525,19 @@ impl Pty {
         let Some(pids) = query_job_pids(job.0) else {
             return ForegroundProcess::Unknown;
         };
-        if let Some(&child_pid) = pids.iter().rev().find(|&&pid| pid != self.child_pid) {
-            return ForegroundProcess::Command(process_image_basename(child_pid));
+        for &pid in pids.iter().rev() {
+            if pid == self.child_pid {
+                continue;
+            }
+            if let Some(name) = process_image_basename(pid) {
+                if name.eq_ignore_ascii_case("conhost.exe")
+                    || name.eq_ignore_ascii_case("openconsole.exe")
+                {
+                    continue;
+                }
+                return ForegroundProcess::Command(Some(name));
+            }
+            return ForegroundProcess::Command(None);
         }
         if pids.contains(&self.child_pid) {
             ForegroundProcess::Shell
@@ -567,12 +578,35 @@ impl Drop for Pty {
 /// Discovered Windows shell profile for quick tab spawning and Settings selection.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WindowsShellProfile {
-    pub id: &'static str,
-    pub label: &'static str,
+    pub id: String,
+    pub label: String,
     pub command: String,
 }
 
-/// Probes installed Windows terminal shells (`pwsh`, `powershell`, `cmd`, `wsl`).
+fn discovered_wsl_distros(wsl_exe: &Path) -> &'static [String] {
+    use std::os::windows::process::CommandExt;
+    use std::sync::OnceLock;
+
+    static DISTROS: OnceLock<Vec<String>> = OnceLock::new();
+    DISTROS
+        .get_or_init(|| {
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let Ok(output) = std::process::Command::new(wsl_exe)
+                .args(["-l", "-q"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+            else {
+                return Vec::new();
+            };
+            if !output.status.success() {
+                return Vec::new();
+            }
+            super::parse_wsl_distro_list(&output.stdout)
+        })
+        .as_slice()
+}
+
+/// Probes installed Windows terminal shells (`pwsh`, `powershell`, `cmd`, `wsl` + distros).
 #[must_use]
 pub fn available_windows_shells() -> Vec<WindowsShellProfile> {
     let mut out = Vec::new();
@@ -589,8 +623,8 @@ pub fn available_windows_shells() -> Vec<WindowsShellProfile> {
     });
     if let Some(p) = pwsh {
         out.push(WindowsShellProfile {
-            id: "pwsh",
-            label: "PowerShell 7",
+            id: "pwsh".to_owned(),
+            label: "PowerShell 7".to_owned(),
             command: p.to_string_lossy().into_owned(),
         });
     }
@@ -609,8 +643,8 @@ pub fn available_windows_shells() -> Vec<WindowsShellProfile> {
     };
     if let Some(p) = powershell {
         out.push(WindowsShellProfile {
-            id: "powershell",
-            label: "Windows PowerShell",
+            id: "powershell".to_owned(),
+            label: "Windows PowerShell".to_owned(),
             command: p.to_string_lossy().into_owned(),
         });
     }
@@ -626,8 +660,8 @@ pub fn available_windows_shells() -> Vec<WindowsShellProfile> {
         .or_else(|| find_on_path("cmd.exe"));
     if let Some(p) = cmd {
         out.push(WindowsShellProfile {
-            id: "cmd",
-            label: "Command Prompt",
+            id: "cmd".to_owned(),
+            label: "Command Prompt".to_owned(),
             command: p.to_string_lossy().into_owned(),
         });
     }
@@ -641,11 +675,28 @@ pub fn available_windows_shells() -> Vec<WindowsShellProfile> {
         }
     };
     if let Some(p) = wsl {
-        out.push(WindowsShellProfile {
-            id: "wsl",
-            label: "WSL",
-            command: p.to_string_lossy().into_owned(),
-        });
+        let distros = discovered_wsl_distros(&p);
+        if distros.is_empty() {
+            out.push(WindowsShellProfile {
+                id: "wsl".to_owned(),
+                label: "WSL".to_owned(),
+                command: p.to_string_lossy().into_owned(),
+            });
+        } else {
+            let exe = p.to_string_lossy();
+            for distro in distros {
+                let cmd_line = if distro.contains(char::is_whitespace) {
+                    format!("{exe} -d \"{distro}\"")
+                } else {
+                    format!("{exe} -d {distro}")
+                };
+                out.push(WindowsShellProfile {
+                    id: format!("wsl:{distro}"),
+                    label: format!("WSL: {distro}"),
+                    command: cmd_line,
+                });
+            }
+        }
     }
 
     out
@@ -829,8 +880,13 @@ fn ensure_powershell_init_script() -> Option<PathBuf> {
 
 fn build_command_line(shell: &OsStr, startup_command: Option<&str>) -> Vec<u16> {
     let shell_str = shell.to_string_lossy();
-    let mut cmd = quote_windows_arg(&shell_str);
-    let leaf = shell_str
+    let (exe, base_args) = super::split_windows_shell_command(&shell_str);
+    let mut cmd = quote_windows_arg(&exe);
+    for arg in &base_args {
+        cmd.push(' ');
+        cmd.push_str(&quote_windows_arg(arg));
+    }
+    let leaf = exe
         .trim()
         .rsplit(['/', '\\'])
         .next()
@@ -839,7 +895,7 @@ fn build_command_line(shell: &OsStr, startup_command: Option<&str>) -> Vec<u16> 
     let leaf_stem = leaf.strip_suffix(".exe").unwrap_or(&leaf);
 
     if let Some(startup) = startup_command {
-        if integration_for_shell(shell) == Some(Integration::Nushell) {
+        if integration_for_shell(OsStr::new(&exe)) == Some(Integration::Nushell) {
             cmd.push(' ');
             cmd.push_str("--execute ");
             cmd.push_str(&quote_windows_arg(startup));

@@ -114,6 +114,8 @@ fn ensure_window_class() -> Result<(), String> {
         style: Default::default(),
         lpfnWndProc: Some(settings_wnd_proc),
         hInstance: hinstance.into(),
+        hIcon: super::load_app_icon(hinstance, false),
+        hIconSm: super::load_app_icon(hinstance, true),
         hCursor: cursor,
         lpszClassName: PCWSTR(class_name.as_ptr()),
         ..Default::default()

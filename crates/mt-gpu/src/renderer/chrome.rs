@@ -217,6 +217,8 @@ impl Renderer {
         }
         #[cfg(windows)]
         self.draw_win_popup(&mut atlas, now);
+        #[cfg(windows)]
+        self.draw_win_confirm(&mut atlas, now);
     }
 
     /// The header band. Draws into `self.top`, the same arbitrary-x chrome layer the
@@ -1399,11 +1401,13 @@ impl Renderer {
     #[cfg(windows)]
     pub(super) fn advance_win_tab_animations(&mut self, now: f64) {
         let popup_animating = self.win_popup.as_ref().is_some_and(|p| p.animating);
+        let confirm_animating = self.win_confirm.as_ref().is_some_and(|c| c.animating);
         let had_active = !self.win_tab_motion.opening.is_empty()
             || !self.win_tab_motion.closing.is_empty()
             || self.win_tab_motion.indicator_from.is_some()
             || self.win_tab_motion.plus_press_start.is_some()
-            || popup_animating;
+            || popup_animating
+            || confirm_animating;
         if !had_active {
             return;
         }
@@ -1428,6 +1432,12 @@ impl Renderer {
             && (popup_dur <= 0.0 || now - popup.opened_at >= popup_dur)
         {
             popup.animating = false;
+        }
+        if let Some(confirm) = &mut self.win_confirm
+            && confirm.animating
+            && (popup_dur <= 0.0 || now - confirm.opened_at >= popup_dur)
+        {
+            confirm.animating = false;
         }
         self.chrome_dirty = true;
     }
@@ -1925,6 +1935,369 @@ impl Renderer {
                 }
             }
         }
+    }
+
+    /// Opens the GPU close-confirmation dialog centered in the window.
+    #[cfg(windows)]
+    pub fn open_win_confirm(
+        &mut self,
+        title: String,
+        detail: String,
+        confirm_label: String,
+        now: f64,
+    ) {
+        self.win_popup = None;
+        let dur = self.win_tab_duration(Self::WIN_POPUP_OPEN_SECONDS);
+        self.win_confirm = Some(WinConfirmDialog {
+            title,
+            detail,
+            confirm_label,
+            opened_at: now,
+            animating: dur > 0.0,
+            focused_confirm: true,
+            hovered: None,
+        });
+        self.chrome_dirty = true;
+        if dur > 0.0 {
+            self.pacer.note_animation(now, dur);
+        }
+        self.pacer.wake_once(now);
+    }
+
+    /// Closes any active GPU close-confirmation dialog.
+    #[cfg(windows)]
+    pub fn close_win_confirm(&mut self, now: f64) {
+        if self.win_confirm.take().is_some() {
+            self.chrome_dirty = true;
+            self.pacer.wake_once(now);
+        }
+    }
+
+    /// Whether the Windows close-confirmation dialog is currently visible.
+    #[cfg(windows)]
+    #[must_use]
+    pub fn win_confirm_open(&self) -> bool {
+        self.win_confirm.is_some()
+    }
+
+    #[cfg(windows)]
+    fn win_confirm_layout_with(
+        &mut self,
+        atlas: &mut mt_atlas::Atlas,
+        dialog: &WinConfirmDialog,
+    ) -> WinConfirmLayout {
+        let s = self.layout.scale * self.layout.ui_scale;
+        let vw = self.layout.viewport[0];
+        let vh = self.layout.viewport[1];
+        let panel_w = (388.0 * s).min((vw - 24.0 * s).max(220.0));
+        let pad_x = 20.0 * s;
+        let pad_top = 18.0 * s;
+        let pad_bottom = 16.0 * s;
+        let m = self.dock_metrics();
+        let mut scratch = crate::elements::kit::DrawList::default();
+        let mut kit = Kit::new(atlas, &mut self.ui_faces, &mut scratch, &self.theme, m);
+
+        let title_pt = 13.5;
+        let body_pt = crate::overlay::controls::LABEL_PT;
+        let btn_pt = 11.5;
+        let (_, title_h) = kit.text_metrics(title_pt, crate::overlay::controls::WEIGHT_MEDIUM);
+        let (_, body_h) = kit.text_metrics(body_pt, crate::elements::kit::WEIGHT_REGULAR);
+        let lines = wrap_dialog_lines(
+            &mut kit,
+            &dialog.detail,
+            (panel_w - 2.0 * pad_x).max(60.0),
+            body_pt,
+            crate::elements::kit::WEIGHT_REGULAR,
+        );
+        let line_gap = 3.0 * s;
+        let detail_h = if lines.is_empty() {
+            0.0
+        } else {
+            lines.len() as f64 * body_h + (lines.len() - 1) as f64 * line_gap
+        };
+        let btn_h = 28.0 * s;
+        let btn_pad_x = 14.0 * s;
+        let cancel_w = (kit.text_width("Cancel", btn_pt, crate::overlay::controls::WEIGHT_MEDIUM)
+            + 2.0 * btn_pad_x)
+            .max(76.0 * s);
+        let confirm_w = (kit.text_width(
+            &dialog.confirm_label,
+            btn_pt,
+            crate::overlay::controls::WEIGHT_MEDIUM,
+        ) + 2.0 * btn_pad_x)
+            .max(92.0 * s);
+        let panel_h = pad_top + title_h + 8.0 * s + detail_h + 18.0 * s + btn_h + pad_bottom;
+        let panel_x = ((vw - panel_w) * 0.5).max(8.0);
+        let panel_y = ((vh - panel_h) * 0.45).max(8.0);
+        let panel = crate::elements::kit::Rect {
+            x: panel_x,
+            y: panel_y,
+            w: panel_w,
+            h: panel_h,
+        };
+        let btn_y = panel.bottom() - pad_bottom - btn_h;
+        let btn_gap = 8.0 * s;
+        let confirm = crate::elements::kit::Rect {
+            x: panel.right() - pad_x - confirm_w,
+            y: btn_y,
+            w: confirm_w,
+            h: btn_h,
+        };
+        let cancel = crate::elements::kit::Rect {
+            x: confirm.x - btn_gap - cancel_w,
+            y: btn_y,
+            w: cancel_w,
+            h: btn_h,
+        };
+        WinConfirmLayout {
+            panel,
+            detail_lines: lines,
+            cancel,
+            confirm,
+        }
+    }
+
+    #[cfg(windows)]
+    fn win_confirm_hit(&mut self, point: [f64; 2]) -> Option<WinConfirmHit> {
+        let dialog = self.win_confirm.as_ref()?.clone();
+        let atlas_rc = Rc::clone(&self.atlas_handle.atlas);
+        let layout = {
+            let mut atlas = atlas_rc.borrow_mut();
+            self.win_confirm_layout_with(&mut atlas, &dialog)
+        };
+        if win_rect_contains(layout.confirm, point) {
+            Some(WinConfirmHit::Confirm)
+        } else if win_rect_contains(layout.cancel, point) {
+            Some(WinConfirmHit::Cancel)
+        } else if win_rect_contains(layout.panel, point) {
+            Some(WinConfirmHit::Panel)
+        } else {
+            Some(WinConfirmHit::Outside)
+        }
+    }
+
+    /// Updates button hover in the close-confirmation dialog. Returns true if over a button.
+    #[cfg(windows)]
+    pub fn win_confirm_pointer_move(&mut self, point: [f64; 2], now: f64) -> bool {
+        let next = match self.win_confirm_hit(point) {
+            Some(WinConfirmHit::Confirm) => Some(WinConfirmResult::Confirm),
+            Some(WinConfirmHit::Cancel) => Some(WinConfirmResult::Cancel),
+            _ => None,
+        };
+        if let Some(dialog) = &mut self.win_confirm
+            && dialog.hovered != next
+        {
+            dialog.hovered = next;
+            self.chrome_dirty = true;
+            self.pacer.wake_once(now);
+        }
+        next.is_some()
+    }
+
+    /// Handles a left click while the close-confirmation dialog is open.
+    #[cfg(windows)]
+    pub fn win_confirm_click(&mut self, point: [f64; 2], now: f64) -> Option<WinConfirmResult> {
+        let hit = self.win_confirm_hit(point)?;
+        match hit {
+            WinConfirmHit::Confirm => {
+                self.win_confirm = None;
+                self.chrome_dirty = true;
+                self.pacer.wake_once(now);
+                Some(WinConfirmResult::Confirm)
+            }
+            WinConfirmHit::Cancel | WinConfirmHit::Outside => {
+                self.win_confirm = None;
+                self.chrome_dirty = true;
+                self.pacer.wake_once(now);
+                Some(WinConfirmResult::Cancel)
+            }
+            WinConfirmHit::Panel => None,
+        }
+    }
+
+    /// Handles keyboard input while the close-confirmation dialog is open.
+    #[cfg(windows)]
+    pub fn win_confirm_key(&mut self, vk: u16, now: f64) -> Option<WinConfirmResult> {
+        const VK_TAB: u16 = 0x09;
+        const VK_RETURN: u16 = 0x0D;
+        const VK_ESCAPE: u16 = 0x1B;
+        const VK_LEFT: u16 = 0x25;
+        const VK_RIGHT: u16 = 0x27;
+
+        let dialog = self.win_confirm.as_mut()?;
+        match vk {
+            VK_ESCAPE => {
+                self.win_confirm = None;
+                self.chrome_dirty = true;
+                self.pacer.wake_once(now);
+                Some(WinConfirmResult::Cancel)
+            }
+            VK_RETURN => {
+                let result = if dialog.focused_confirm {
+                    WinConfirmResult::Confirm
+                } else {
+                    WinConfirmResult::Cancel
+                };
+                self.win_confirm = None;
+                self.chrome_dirty = true;
+                self.pacer.wake_once(now);
+                Some(result)
+            }
+            VK_TAB | VK_LEFT | VK_RIGHT => {
+                dialog.focused_confirm = !dialog.focused_confirm;
+                self.chrome_dirty = true;
+                self.pacer.wake_once(now);
+                None
+            }
+            _ => None,
+        }
+    }
+
+    #[cfg(windows)]
+    fn draw_win_confirm(&mut self, atlas: &mut mt_atlas::Atlas, now: f64) {
+        let Some(dialog) = self.win_confirm.clone() else {
+            return;
+        };
+        let dur = self.win_tab_duration(Self::WIN_POPUP_OPEN_SECONDS);
+        let t = if dur > 0.0 && dialog.animating {
+            ((now - dialog.opened_at) / dur).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let alpha = 1.0 - (1.0 - t).powi(3);
+        let s = self.layout.scale * self.layout.ui_scale;
+        let y_shift = (1.0 - alpha) * -8.0 * s;
+        let layout = self.win_confirm_layout_with(atlas, &dialog);
+        let m = self.dock_metrics();
+        let vw = self.layout.viewport[0];
+        let vh = self.layout.viewport[1];
+        let mut kit = Kit::new(atlas, &mut self.ui_faces, &mut self.top, &self.theme, m);
+
+        // Backdrop scrim.
+        kit.push_shape(crate::shape::ShapeInstance {
+            origin: [0.0, 0.0],
+            size: [vw as f32, vh as f32],
+            radius: 0.0,
+            stroke_w: 0.0,
+            fill: crate::elements::kit::with_alpha(0x0000_00FF, (0.45 * alpha) as f32),
+            stroke_col: 0,
+            birth_ms: 0,
+            anim: 0,
+            square_corners: 0,
+        });
+
+        let panel_rect = crate::elements::kit::Rect {
+            x: layout.panel.x,
+            y: layout.panel.y + y_shift,
+            w: layout.panel.w,
+            h: layout.panel.h,
+        };
+        crate::overlay::controls::panel(&mut kit, panel_rect, 12.0, alpha, s, false);
+
+        let pad_x = 20.0 * s;
+        let pad_top = 18.0 * s;
+        let title_pt = 13.5;
+        let body_pt = crate::overlay::controls::LABEL_PT;
+        let btn_pt = 11.5;
+
+        let (t_base, t_h) = kit.text_metrics(title_pt, crate::overlay::controls::WEIGHT_MEDIUM);
+        let title_col = crate::overlay::controls::ink(&kit, Role::Fg, 1.0, alpha);
+        kit.text(
+            &dialog.title,
+            [panel_rect.x + pad_x, panel_rect.y + pad_top + t_base],
+            title_pt,
+            crate::overlay::controls::WEIGHT_MEDIUM,
+            title_col,
+        );
+
+        let (b_base, b_h) = kit.text_metrics(body_pt, crate::elements::kit::WEIGHT_REGULAR);
+        let body_col = crate::overlay::controls::text_tier(
+            &kit,
+            Role::Dim,
+            crate::overlay::controls::tier::METADATA,
+            alpha,
+        );
+        let mut cur_y = panel_rect.y + pad_top + t_h + 8.0 * s;
+        let line_gap = 3.0 * s;
+        for line in &layout.detail_lines {
+            kit.text(
+                line,
+                [panel_rect.x + pad_x, cur_y + b_base],
+                body_pt,
+                crate::elements::kit::WEIGHT_REGULAR,
+                body_col,
+            );
+            cur_y += b_h + line_gap;
+        }
+
+        let theme = *kit.theme();
+        let (btn_base, btn_h) = kit.text_metrics(btn_pt, crate::overlay::controls::WEIGHT_MEDIUM);
+
+        // Cancel button
+        let cancel_rect = crate::elements::kit::Rect {
+            x: layout.cancel.x,
+            y: layout.cancel.y + y_shift,
+            w: layout.cancel.w,
+            h: layout.cancel.h,
+        };
+        let cancel_hov = dialog.hovered == Some(WinConfirmResult::Cancel);
+        let cancel_focus = !dialog.focused_confirm;
+        let cancel_fill = Role::Fg.at(&theme, (if cancel_hov { 0.14 } else { 0.07 } * alpha) as f32);
+        let cancel_stroke = if cancel_focus {
+            Role::Fg.at(&theme, (0.45 * alpha) as f32)
+        } else {
+            crate::elements::kit::with_alpha(theme.line2(), alpha as f32)
+        };
+        kit.panel(cancel_rect, 6.0 * s, cancel_fill, cancel_stroke, m.hairline);
+        let cw = kit.text_width("Cancel", btn_pt, crate::overlay::controls::WEIGHT_MEDIUM);
+        kit.text(
+            "Cancel",
+            [
+                cancel_rect.x + (cancel_rect.w - cw) * 0.5,
+                cancel_rect.y + (cancel_rect.h - btn_h) * 0.5 + btn_base,
+            ],
+            btn_pt,
+            crate::overlay::controls::WEIGHT_MEDIUM,
+            Role::Fg.at(&theme, (0.92 * alpha) as f32),
+        );
+
+        // Destructive Confirm button
+        let confirm_rect = crate::elements::kit::Rect {
+            x: layout.confirm.x,
+            y: layout.confirm.y + y_shift,
+            w: layout.confirm.w,
+            h: layout.confirm.h,
+        };
+        let confirm_hov = dialog.hovered == Some(WinConfirmResult::Confirm);
+        let confirm_focus = dialog.focused_confirm;
+        let confirm_fill = Role::Err.at(&theme, (if confirm_hov { 0.92 } else { 0.78 } * alpha) as f32);
+        let confirm_stroke = if confirm_focus {
+            Role::Fg.at(&theme, (0.70 * alpha) as f32)
+        } else {
+            0
+        };
+        kit.panel(
+            confirm_rect,
+            6.0 * s,
+            confirm_fill,
+            confirm_stroke,
+            if confirm_focus { m.hairline } else { 0.0 },
+        );
+        let kw = kit.text_width(
+            &dialog.confirm_label,
+            btn_pt,
+            crate::overlay::controls::WEIGHT_MEDIUM,
+        );
+        kit.text(
+            &dialog.confirm_label,
+            [
+                confirm_rect.x + (confirm_rect.w - kw) * 0.5,
+                confirm_rect.y + (confirm_rect.h - btn_h) * 0.5 + btn_base,
+            ],
+            btn_pt,
+            crate::overlay::controls::WEIGHT_MEDIUM,
+            crate::elements::kit::with_alpha(0xFFFF_FFFF, alpha as f32),
+        );
     }
 
     /// Current device-pixel rect of tab `idx`, if laid out.
@@ -2844,6 +3217,54 @@ fn next_enabled_popup_index(
         }
     }
     None
+}
+
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WinConfirmHit {
+    Confirm,
+    Cancel,
+    Panel,
+    Outside,
+}
+
+#[cfg(windows)]
+struct WinConfirmLayout {
+    panel: crate::elements::kit::Rect,
+    detail_lines: Vec<String>,
+    cancel: crate::elements::kit::Rect,
+    confirm: crate::elements::kit::Rect,
+}
+
+#[cfg(windows)]
+fn wrap_dialog_lines(
+    kit: &mut Kit<'_>,
+    text: &str,
+    max_w: f64,
+    size_pt: f64,
+    weight: f64,
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    for para in text.lines() {
+        let mut cur = String::new();
+        for word in para.split_whitespace() {
+            if cur.is_empty() {
+                cur.push_str(word);
+                continue;
+            }
+            let cand = format!("{cur} {word}");
+            if kit.text_width(&cand, size_pt, weight) <= max_w {
+                cur = cand;
+            } else {
+                lines.push(cur);
+                cur = word.to_owned();
+            }
+        }
+        if !cur.is_empty() {
+            lines.push(cur);
+        }
+    }
+    lines
 }
 
 #[cfg(windows)]

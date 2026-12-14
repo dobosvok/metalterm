@@ -1,6 +1,6 @@
 ## What's new
 
-- Added native Windows support with a Windows Terminal-style tab bar, multi-shell picker (PowerShell, Command Prompt, WSL), native Settings window, and Input Field autosuggestions and completion.
+- Added native Windows support with a Windows Terminal-style tab bar, multi-shell and WSL distro picker, native Settings window, Input Field autosuggestions and completion, close confirmation for running processes, and window placement restoration.
 
 ## Changed
 

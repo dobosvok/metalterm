@@ -74,15 +74,16 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
         shell: bash
         run: |
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" --clobber \
+          if gh release view "$TAG" -R "$REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" -R "$REPO" --clobber \
               dist-win/metalterm-windows-x64.exe \
               dist-win/metalterm-windows-arm64.exe \
               dist-win/SHA256SUMS.txt
           else
-            gh release create "$TAG" --prerelease \
+            gh release create "$TAG" -R "$REPO" --prerelease \
               --title "Metalterm $TAG (Windows Preview)" \
               --notes "Standalone native Windows builds (Direct3D 11, DirectWrite, ConPTY, Win32; static CRT — no VC++ Redistributable required)." \
               dist-win/metalterm-windows-x64.exe \

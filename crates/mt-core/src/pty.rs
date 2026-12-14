@@ -370,6 +370,154 @@ pub(crate) enum ForegroundProcess {
     Unknown,
 }
 
+/// Parses `wsl.exe -l -q` output (UTF-16LE with/without BOM or UTF-8), filtering
+/// empty lines and internal Docker helper distros while preserving discovery order.
+#[cfg(any(windows, test))]
+pub(crate) fn parse_wsl_distro_list(bytes: &[u8]) -> Vec<String> {
+    let text = if bytes.starts_with(&[0xFF, 0xFE]) || (bytes.len() >= 2 && bytes[1] == 0) {
+        let start = usize::from(bytes.starts_with(&[0xFF, 0xFE])) * 2;
+        let units: Vec<u16> = bytes[start..]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        String::from_utf16_lossy(&units)
+    } else {
+        String::from_utf8_lossy(bytes).into_owned()
+    };
+
+    let mut seen = std::collections::HashSet::new();
+    let mut distros = Vec::new();
+    for line in text.lines() {
+        let name = line
+            .trim_matches(|c: char| c == '\u{FEFF}' || c == '\0' || c.is_whitespace());
+        if name.is_empty()
+            || name.eq_ignore_ascii_case("docker-desktop")
+            || name.eq_ignore_ascii_case("docker-desktop-data")
+        {
+            continue;
+        }
+        let lower = name.to_ascii_lowercase();
+        if seen.insert(lower) {
+            distros.push(name.to_owned());
+        }
+    }
+    distros
+}
+
+/// Splits a Windows shell command string (e.g. `C:\Windows\System32\wsl.exe -d Ubuntu`)
+/// into `(executable, arguments)` so each token is quoted properly for `CreateProcessW`.
+#[cfg(any(windows, test))]
+pub(crate) fn split_windows_shell_command(shell: &str) -> (String, Vec<String>) {
+    let trimmed = shell.trim();
+    if trimmed.is_empty() {
+        return (String::new(), Vec::new());
+    }
+    if let Some(after_open) = trimmed.strip_prefix('"') {
+        if let Some(close) = after_open.find('"') {
+            let exe = after_open[..close].trim().to_owned();
+            let rest = after_open[close + 1..].trim_start();
+            return (exe, parse_windows_args(rest));
+        }
+    }
+    if std::path::Path::new(trimmed).is_file() {
+        return (trimmed.to_owned(), Vec::new());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let mut search_from = 0usize;
+    while let Some(rel) = lower[search_from..].find(".exe") {
+        let exe_end = search_from + rel + 4;
+        if exe_end == trimmed.len() {
+            return (trimmed.to_owned(), Vec::new());
+        }
+        if trimmed[exe_end..]
+            .chars()
+            .next()
+            .is_some_and(char::is_whitespace)
+        {
+            let exe = trimmed[..exe_end].trim().to_owned();
+            let rest = trimmed[exe_end..].trim_start();
+            return (exe, parse_windows_args(rest));
+        }
+        search_from = exe_end;
+    }
+    if let Some(ws) = trimmed.find(char::is_whitespace) {
+        let exe = trimmed[..ws].to_owned();
+        let rest = trimmed[ws..].trim_start();
+        return (exe, parse_windows_args(rest));
+    }
+    (trimmed.to_owned(), Vec::new())
+}
+
+#[cfg(any(windows, test))]
+fn parse_windows_args(rest: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut has_token = false;
+    for ch in rest.chars() {
+        if ch == '"' {
+            in_quotes = !in_quotes;
+            has_token = true;
+        } else if ch.is_whitespace() && !in_quotes {
+            if has_token {
+                args.push(std::mem::take(&mut cur));
+                has_token = false;
+            }
+        } else {
+            cur.push(ch);
+            has_token = true;
+        }
+    }
+    if has_token {
+        args.push(cur);
+    }
+    args
+}
+
+#[cfg(test)]
+mod win_shell_parse_tests {
+    use super::*;
+
+    #[test]
+    fn parse_wsl_distro_list_handles_utf16le_bom_and_docker_filter() {
+        let sample = "\u{FEFF}Ubuntu-24.04\r\ndocker-desktop\r\nArch\r\ndocker-desktop-data\r\n\r\n";
+        let mut utf16 = Vec::with_capacity(2 + sample.len() * 2);
+        utf16.extend_from_slice(&[0xFF, 0xFE]);
+        for u in sample.encode_utf16() {
+            utf16.extend_from_slice(&u.to_le_bytes());
+        }
+        assert_eq!(parse_wsl_distro_list(&utf16), vec!["Ubuntu-24.04", "Arch"]);
+    }
+
+    #[test]
+    fn parse_wsl_distro_list_handles_utf8_and_dedupes() {
+        let raw = b"Debian\nUbuntu\ndebian\n";
+        assert_eq!(parse_wsl_distro_list(raw), vec!["Debian", "Ubuntu"]);
+    }
+
+    #[test]
+    fn split_windows_shell_command_preserves_paths_and_distro_args() {
+        assert_eq!(
+            split_windows_shell_command(r"C:\Program Files\PowerShell\7\pwsh.exe"),
+            (r"C:\Program Files\PowerShell\7\pwsh.exe".to_owned(), Vec::new())
+        );
+        assert_eq!(
+            split_windows_shell_command(r"C:\Windows\System32\wsl.exe -d Ubuntu-24.04"),
+            (
+                r"C:\Windows\System32\wsl.exe".to_owned(),
+                vec!["-d".to_owned(), "Ubuntu-24.04".to_owned()]
+            )
+        );
+        assert_eq!(
+            split_windows_shell_command(r#""C:\Program Files\App\foo.exe" --flag "arg 1""#),
+            (
+                r"C:\Program Files\App\foo.exe".to_owned(),
+                vec!["--flag".to_owned(), "arg 1".to_owned()]
+            )
+        );
+    }
+}
+
 #[cfg(all(test, unix))]
 #[path = "pty/tests.rs"]
 mod tests;

@@ -257,6 +257,8 @@ impl Renderer {
             #[cfg(windows)]
             win_popup: None,
             #[cfg(windows)]
+            win_confirm: None,
+            #[cfg(windows)]
             win_caption_hover: None,
             #[cfg(windows)]
             win_caption_pressed: None,
