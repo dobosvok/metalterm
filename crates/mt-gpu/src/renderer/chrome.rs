@@ -219,6 +219,10 @@ impl Renderer {
         self.draw_win_popup(&mut atlas, now);
         #[cfg(windows)]
         self.draw_win_confirm(&mut atlas, now);
+        #[cfg(windows)]
+        self.draw_win_switcher(&mut atlas, now);
+        #[cfg(windows)]
+        self.draw_win_rename(&mut atlas, now);
     }
 
     /// The header band. Draws into `self.top`, the same arbitrary-x chrome layer the
@@ -1402,12 +1406,16 @@ impl Renderer {
     pub(super) fn advance_win_tab_animations(&mut self, now: f64) {
         let popup_animating = self.win_popup.as_ref().is_some_and(|p| p.animating);
         let confirm_animating = self.win_confirm.as_ref().is_some_and(|c| c.animating);
+        let switcher_animating = self.win_switcher.as_ref().is_some_and(|s| s.animating);
+        let rename_animating = self.win_rename.as_ref().is_some_and(|r| r.animating);
         let had_active = !self.win_tab_motion.opening.is_empty()
             || !self.win_tab_motion.closing.is_empty()
             || self.win_tab_motion.indicator_from.is_some()
             || self.win_tab_motion.plus_press_start.is_some()
             || popup_animating
-            || confirm_animating;
+            || confirm_animating
+            || switcher_animating
+            || rename_animating;
         if !had_active {
             return;
         }
@@ -1438,6 +1446,18 @@ impl Renderer {
             && (popup_dur <= 0.0 || now - confirm.opened_at >= popup_dur)
         {
             confirm.animating = false;
+        }
+        if let Some(switcher) = &mut self.win_switcher
+            && switcher.animating
+            && (popup_dur <= 0.0 || now - switcher.opened_at >= popup_dur)
+        {
+            switcher.animating = false;
+        }
+        if let Some(rename) = &mut self.win_rename
+            && rename.animating
+            && (popup_dur <= 0.0 || now - rename.opened_at >= popup_dur)
+        {
+            rename.animating = false;
         }
         self.chrome_dirty = true;
     }
@@ -1937,6 +1957,28 @@ impl Renderer {
         }
     }
 
+    /// Closes any active Windows modal overlay (`popup`, `confirm`, `switcher`, `rename`).
+    #[cfg(windows)]
+    fn close_win_submodals(&mut self) {
+        self.win_popup = None;
+        self.win_confirm = None;
+        self.win_switcher = None;
+        self.win_rename = None;
+    }
+
+    #[cfg(windows)]
+    fn modal_entrance(&self, opened_at: f64, animating: bool, now: f64) -> (f64, f64) {
+        let dur = self.win_tab_duration(Self::WIN_POPUP_OPEN_SECONDS);
+        let t = if dur > 0.0 && animating {
+            ((now - opened_at) / dur).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let alpha = 1.0 - (1.0 - t).powi(3);
+        let s = self.layout.scale * self.layout.ui_scale;
+        (alpha, (1.0 - alpha) * -8.0 * s)
+    }
+
     /// Opens the GPU close-confirmation dialog centered in the window.
     #[cfg(windows)]
     pub fn open_win_confirm(
@@ -1946,7 +1988,7 @@ impl Renderer {
         confirm_label: String,
         now: f64,
     ) {
-        self.win_popup = None;
+        self.close_win_submodals();
         let dur = self.win_tab_duration(Self::WIN_POPUP_OPEN_SECONDS);
         self.win_confirm = Some(WinConfirmDialog {
             title,
@@ -2158,33 +2200,15 @@ impl Renderer {
         let Some(dialog) = self.win_confirm.clone() else {
             return;
         };
-        let dur = self.win_tab_duration(Self::WIN_POPUP_OPEN_SECONDS);
-        let t = if dur > 0.0 && dialog.animating {
-            ((now - dialog.opened_at) / dur).clamp(0.0, 1.0)
-        } else {
-            1.0
-        };
-        let alpha = 1.0 - (1.0 - t).powi(3);
+        let (alpha, y_shift) = self.modal_entrance(dialog.opened_at, dialog.animating, now);
         let s = self.layout.scale * self.layout.ui_scale;
-        let y_shift = (1.0 - alpha) * -8.0 * s;
         let layout = self.win_confirm_layout_with(atlas, &dialog);
         let m = self.dock_metrics();
         let vw = self.layout.viewport[0];
         let vh = self.layout.viewport[1];
         let mut kit = Kit::new(atlas, &mut self.ui_faces, &mut self.top, &self.theme, m);
 
-        // Backdrop scrim.
-        kit.push_shape(crate::shape::ShapeInstance {
-            origin: [0.0, 0.0],
-            size: [vw as f32, vh as f32],
-            radius: 0.0,
-            stroke_w: 0.0,
-            fill: crate::elements::kit::with_alpha(0x0000_00FF, (0.45 * alpha) as f32),
-            stroke_col: 0,
-            birth_ms: 0,
-            anim: 0,
-            square_corners: 0,
-        });
+        draw_win_scrim(&mut kit, vw, vh, alpha);
 
         let panel_rect = crate::elements::kit::Rect {
             x: layout.panel.x,
@@ -2230,9 +2254,6 @@ impl Renderer {
             cur_y += b_h + line_gap;
         }
 
-        let theme = *kit.theme();
-        let (btn_base, btn_h) = kit.text_metrics(btn_pt, crate::overlay::controls::WEIGHT_MEDIUM);
-
         // Cancel button
         let cancel_rect = crate::elements::kit::Rect {
             x: layout.cancel.x,
@@ -2240,25 +2261,17 @@ impl Renderer {
             w: layout.cancel.w,
             h: layout.cancel.h,
         };
-        let cancel_hov = dialog.hovered == Some(WinConfirmResult::Cancel);
-        let cancel_focus = !dialog.focused_confirm;
-        let cancel_fill = Role::Fg.at(&theme, (if cancel_hov { 0.14 } else { 0.07 } * alpha) as f32);
-        let cancel_stroke = if cancel_focus {
-            Role::Fg.at(&theme, (0.45 * alpha) as f32)
-        } else {
-            crate::elements::kit::with_alpha(theme.line2(), alpha as f32)
-        };
-        kit.panel(cancel_rect, 6.0 * s, cancel_fill, cancel_stroke, m.hairline);
-        let cw = kit.text_width("Cancel", btn_pt, crate::overlay::controls::WEIGHT_MEDIUM);
-        kit.text(
+        draw_win_modal_button(
+            &mut kit,
+            cancel_rect,
             "Cancel",
-            [
-                cancel_rect.x + (cancel_rect.w - cw) * 0.5,
-                cancel_rect.y + (cancel_rect.h - btn_h) * 0.5 + btn_base,
-            ],
             btn_pt,
-            crate::overlay::controls::WEIGHT_MEDIUM,
-            Role::Fg.at(&theme, (0.92 * alpha) as f32),
+            alpha,
+            s,
+            m.hairline,
+            dialog.hovered == Some(WinConfirmResult::Cancel),
+            !dialog.focused_confirm,
+            false,
         );
 
         // Destructive Confirm button
@@ -2268,35 +2281,754 @@ impl Renderer {
             w: layout.confirm.w,
             h: layout.confirm.h,
         };
-        let confirm_hov = dialog.hovered == Some(WinConfirmResult::Confirm);
-        let confirm_focus = dialog.focused_confirm;
-        let confirm_fill = Role::Err.at(&theme, (if confirm_hov { 0.92 } else { 0.78 } * alpha) as f32);
-        let confirm_stroke = if confirm_focus {
-            Role::Fg.at(&theme, (0.70 * alpha) as f32)
-        } else {
-            0
+        draw_win_modal_button(
+            &mut kit,
+            confirm_rect,
+            &dialog.confirm_label,
+            btn_pt,
+            alpha,
+            s,
+            m.hairline,
+            dialog.hovered == Some(WinConfirmResult::Confirm),
+            dialog.focused_confirm,
+            true,
+        );
+    }
+
+    // ---- GPU Tab Switcher (`ShowAllTabs`) ------------------------------------
+
+    #[cfg(windows)]
+    pub fn open_win_switcher(&mut self, active_idx: usize, now: f64) {
+        self.close_win_submodals();
+        let dur = self.win_tab_duration(Self::WIN_POPUP_OPEN_SECONDS);
+        let selected = active_idx.min(self.win_tabs.len().saturating_sub(1));
+        self.win_switcher = Some(WinTabSwitcher {
+            filter: String::new(),
+            selected,
+            opened_at: now,
+            animating: dur > 0.0,
+            hovered: None,
+        });
+        self.chrome_dirty = true;
+        if dur > 0.0 {
+            self.pacer.note_animation(now, dur);
+        }
+        self.pacer.wake_once(now);
+    }
+
+    #[cfg(windows)]
+    pub fn close_win_switcher(&mut self, now: f64) {
+        if self.win_switcher.take().is_some() {
+            self.chrome_dirty = true;
+            self.pacer.wake_once(now);
+        }
+    }
+
+    #[cfg(windows)]
+    #[must_use]
+    pub fn win_switcher_open(&self) -> bool {
+        self.win_switcher.is_some()
+    }
+
+    #[cfg(windows)]
+    fn win_switcher_matches(&self, filter: &str) -> Vec<usize> {
+        let q = filter.trim().to_ascii_lowercase();
+        self.win_tabs
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| q.is_empty() || item.title.to_ascii_lowercase().contains(&q))
+            .map(|(idx, _)| idx)
+            .collect()
+    }
+
+    #[cfg(windows)]
+    fn win_switcher_layout(&self, filter: &str) -> WinSwitcherLayout {
+        let s = self.layout.scale * self.layout.ui_scale;
+        let vw = self.layout.viewport[0];
+        let vh = self.layout.viewport[1];
+        let matches = self.win_switcher_matches(filter);
+        let visible_count = matches.len().clamp(1, 9);
+        let panel_w = (430.0 * s).min((vw - 24.0 * s).max(240.0));
+        let pad_x = 16.0 * s;
+        let top_pad = 14.0 * s;
+        let eyebrow_h = 16.0 * s;
+        let search_h = 30.0 * s;
+        let row_h = 30.0 * s;
+        let row_gap = 2.0 * s;
+        let bottom_pad = 14.0 * s;
+        let rows_h = visible_count as f64 * row_h + visible_count.saturating_sub(1) as f64 * row_gap;
+        let panel_h = top_pad + eyebrow_h + 6.0 * s + search_h + 10.0 * s + rows_h + bottom_pad;
+        let panel_x = ((vw - panel_w) * 0.5).max(8.0);
+        let panel_y = ((vh - panel_h) * 0.28).max(self.layout.chrome_top + 12.0 * s);
+        let panel = crate::elements::kit::Rect {
+            x: panel_x,
+            y: panel_y,
+            w: panel_w,
+            h: panel_h,
+        };
+        let search = crate::elements::kit::Rect {
+            x: panel.x + pad_x,
+            y: panel.y + top_pad + eyebrow_h + 6.0 * s,
+            w: panel.w - 2.0 * pad_x,
+            h: search_h,
+        };
+        let mut rows = Vec::with_capacity(matches.len().min(9));
+        let mut ry = search.bottom() + 10.0 * s;
+        for tab_idx in matches.into_iter().take(9) {
+            rows.push((
+                tab_idx,
+                crate::elements::kit::Rect {
+                    x: panel.x + pad_x * 0.5,
+                    y: ry,
+                    w: panel.w - pad_x,
+                    h: row_h,
+                },
+            ));
+            ry += row_h + row_gap;
+        }
+        WinSwitcherLayout {
+            panel,
+            eyebrow_y: panel.y + top_pad,
+            search,
+            rows,
+        }
+    }
+
+    #[cfg(windows)]
+    pub fn win_switcher_pointer_move(&mut self, point: [f64; 2], now: f64) -> bool {
+        let Some(sw) = &self.win_switcher else {
+            return false;
+        };
+        let layout = self.win_switcher_layout(&sw.filter);
+        let next = layout
+            .rows
+            .iter()
+            .position(|(_, r)| win_rect_contains(*r, point));
+        if let Some(sw) = &mut self.win_switcher
+            && sw.hovered != next
+        {
+            sw.hovered = next;
+            if let Some(pos) = next {
+                sw.selected = pos;
+            }
+            self.chrome_dirty = true;
+            self.pacer.wake_once(now);
+        }
+        next.is_some()
+    }
+
+    #[cfg(windows)]
+    pub fn win_switcher_click(&mut self, point: [f64; 2], now: f64) -> Option<WinSwitcherResult> {
+        let sw = self.win_switcher.as_ref()?.clone();
+        let layout = self.win_switcher_layout(&sw.filter);
+        for &(tab_idx, r) in &layout.rows {
+            if win_rect_contains(r, point) {
+                self.win_switcher = None;
+                self.chrome_dirty = true;
+                self.pacer.wake_once(now);
+                return Some(WinSwitcherResult::Select(tab_idx));
+            }
+        }
+        if !win_rect_contains(layout.panel, point) {
+            self.win_switcher = None;
+            self.chrome_dirty = true;
+            self.pacer.wake_once(now);
+            return Some(WinSwitcherResult::Cancel);
+        }
+        None
+    }
+
+    #[cfg(windows)]
+    pub fn win_switcher_key(&mut self, vk: u16, now: f64) -> Option<WinSwitcherResult> {
+        const VK_BACK: u16 = 0x08;
+        const VK_TAB: u16 = 0x09;
+        const VK_RETURN: u16 = 0x0D;
+        const VK_ESCAPE: u16 = 0x1B;
+        const VK_UP: u16 = 0x26;
+        const VK_DOWN: u16 = 0x28;
+
+        let filter = self.win_switcher.as_ref()?.filter.clone();
+        let matches = self.win_switcher_matches(&filter);
+        let count = matches.len().min(9);
+
+        let sw = self.win_switcher.as_mut()?;
+        match vk {
+            VK_ESCAPE => {
+                self.win_switcher = None;
+                self.chrome_dirty = true;
+                self.pacer.wake_once(now);
+                Some(WinSwitcherResult::Cancel)
+            }
+            VK_RETURN => {
+                let target = matches.get(sw.selected).copied();
+                self.win_switcher = None;
+                self.chrome_dirty = true;
+                self.pacer.wake_once(now);
+                Some(target.map_or(WinSwitcherResult::Cancel, WinSwitcherResult::Select))
+            }
+            VK_UP | VK_DOWN | VK_TAB => {
+                if count > 0 {
+                    let dir: isize = if vk == VK_UP { -1 } else { 1 };
+                    sw.selected = ((sw.selected.min(count - 1) as isize + dir)
+                        .rem_euclid(count as isize)) as usize;
+                    sw.hovered = None;
+                    self.chrome_dirty = true;
+                    self.pacer.wake_once(now);
+                }
+                None
+            }
+            VK_BACK => {
+                if sw.filter.pop().is_some() {
+                    sw.selected = 0;
+                    sw.hovered = None;
+                    self.chrome_dirty = true;
+                    self.pacer.wake_once(now);
+                }
+                None
+            }
+            0x31..=0x39 if sw.filter.is_empty() => {
+                let want = (vk - 0x31) as usize;
+                if let Some(&tab_idx) = matches.get(want) {
+                    self.win_switcher = None;
+                    self.chrome_dirty = true;
+                    self.pacer.wake_once(now);
+                    Some(WinSwitcherResult::Select(tab_idx))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    #[cfg(windows)]
+    pub fn win_switcher_char(&mut self, ch: char, now: f64) {
+        if ch.is_control() {
+            return;
+        }
+        let Some(sw) = &mut self.win_switcher else {
+            return;
+        };
+        if sw.filter.chars().count() < 48 {
+            sw.filter.push(ch);
+            sw.selected = 0;
+            sw.hovered = None;
+            self.chrome_dirty = true;
+            self.pacer.wake_once(now);
+        }
+    }
+
+    #[cfg(windows)]
+    fn draw_win_switcher(&mut self, atlas: &mut mt_atlas::Atlas, now: f64) {
+        let Some(sw) = self.win_switcher.clone() else {
+            return;
+        };
+        let (alpha, y_shift) = self.modal_entrance(sw.opened_at, sw.animating, now);
+        let s = self.layout.scale * self.layout.ui_scale;
+        let layout = self.win_switcher_layout(&sw.filter);
+        let m = self.dock_metrics();
+        let vw = self.layout.viewport[0];
+        let vh = self.layout.viewport[1];
+        let tabs = self.win_tabs.clone();
+        let mut kit = Kit::new(atlas, &mut self.ui_faces, &mut self.top, &self.theme, m);
+
+        draw_win_scrim(&mut kit, vw, vh, alpha);
+        let panel_rect = crate::elements::kit::Rect {
+            x: layout.panel.x,
+            y: layout.panel.y + y_shift,
+            w: layout.panel.w,
+            h: layout.panel.h,
+        };
+        crate::overlay::controls::panel(&mut kit, panel_rect, 12.0, alpha, s, false);
+
+        let (eb_base, _) = kit.text_metrics(
+            crate::overlay::controls::EYEBROW_PT,
+            crate::overlay::controls::WEIGHT_MEDIUM,
+        );
+        crate::overlay::controls::eyebrow(
+            &mut kit,
+            "OPEN TABS",
+            panel_rect.x + 16.0 * s,
+            layout.eyebrow_y + y_shift + eb_base,
+            alpha,
+        );
+
+        let theme = *kit.theme();
+        let search_rect = crate::elements::kit::Rect {
+            x: layout.search.x,
+            y: layout.search.y + y_shift,
+            w: layout.search.w,
+            h: layout.search.h,
         };
         kit.panel(
-            confirm_rect,
-            6.0 * s,
-            confirm_fill,
-            confirm_stroke,
-            if confirm_focus { m.hairline } else { 0.0 },
+            search_rect,
+            7.0 * s,
+            Role::Fg.at(&theme, (0.06 * alpha) as f32),
+            Role::Accent.at(&theme, (0.55 * alpha) as f32),
+            m.hairline,
         );
-        let kw = kit.text_width(
-            &dialog.confirm_label,
-            btn_pt,
+        let (s_base, s_h) = kit.text_metrics(
+            crate::overlay::controls::LABEL_PT,
+            crate::elements::kit::WEIGHT_REGULAR,
+        );
+        let sy = search_rect.y + (search_rect.h - s_h) * 0.5 + s_base;
+        let sx = search_rect.x + 10.0 * s;
+        if sw.filter.is_empty() {
+            kit.text(
+                "Type to filter tabs...",
+                [sx, sy],
+                crate::overlay::controls::LABEL_PT,
+                crate::elements::kit::WEIGHT_REGULAR,
+                Role::Dim.at(&theme, (0.55 * alpha) as f32),
+            );
+        } else {
+            kit.text(
+                &sw.filter,
+                [sx, sy],
+                crate::overlay::controls::LABEL_PT,
+                crate::elements::kit::WEIGHT_REGULAR,
+                Role::Fg.at(&theme, (0.95 * alpha) as f32),
+            );
+        }
+
+        let (lbl_base, lbl_h) = kit.text_metrics(
+            crate::overlay::controls::LABEL_PT,
             crate::overlay::controls::WEIGHT_MEDIUM,
         );
-        kit.text(
-            &dialog.confirm_label,
-            [
-                confirm_rect.x + (confirm_rect.w - kw) * 0.5,
-                confirm_rect.y + (confirm_rect.h - btn_h) * 0.5 + btn_base,
-            ],
-            btn_pt,
+        let (meta_base, meta_h) =
+            kit.text_metrics(9.5, crate::elements::kit::WEIGHT_REGULAR);
+        if layout.rows.is_empty() {
+            let py = search_rect.bottom() + 10.0 * s + (30.0 * s - lbl_h) * 0.5 + lbl_base;
+            kit.text(
+                "No matching tabs",
+                [panel_rect.x + 16.0 * s, py],
+                crate::overlay::controls::LABEL_PT,
+                crate::elements::kit::WEIGHT_REGULAR,
+                Role::Dim.at(&theme, (0.60 * alpha) as f32),
+            );
+            return;
+        }
+
+        let sel = sw.selected.min(layout.rows.len().saturating_sub(1));
+        for (pos, &(tab_idx, r)) in layout.rows.iter().enumerate() {
+            let Some(item) = tabs.get(tab_idx) else {
+                continue;
+            };
+            let row_rect = crate::elements::kit::Rect {
+                x: r.x,
+                y: r.y + y_shift,
+                w: r.w,
+                h: r.h,
+            };
+            let is_sel = pos == sel;
+            if is_sel {
+                kit.panel(
+                    row_rect,
+                    7.0 * s,
+                    crate::elements::kit::with_alpha(theme.selection_a(), alpha as f32),
+                    Role::Accent.at(&theme, (0.28 * alpha) as f32),
+                    m.hairline,
+                );
+            }
+            let badge = format!("{}", tab_idx + 1);
+            let bx = row_rect.x + 10.0 * s;
+            let by = row_rect.y + (row_rect.h - meta_h) * 0.5 + meta_base;
+            kit.text(
+                &badge,
+                [bx, by],
+                9.5,
+                crate::elements::kit::WEIGHT_REGULAR,
+                Role::Dim.at(&theme, (0.72 * alpha) as f32),
+            );
+            let mut tx = bx + 18.0 * s;
+            let dot_col = match item.activity {
+                TabActivity::Running | TabActivity::Progress(_) => {
+                    Some(Role::Accent.at(&theme, (0.95 * alpha) as f32))
+                }
+                TabActivity::Succeeded => Some(Role::Ok.at(&theme, (0.92 * alpha) as f32)),
+                TabActivity::Failed => Some(Role::Err.at(&theme, (0.95 * alpha) as f32)),
+                TabActivity::Idle => None,
+            };
+            if let Some(col) = dot_col {
+                let ds = (5.0 * s).max(5.0);
+                kit.panel(
+                    crate::elements::kit::Rect {
+                        x: tx,
+                        y: row_rect.y + (row_rect.h - ds) * 0.5,
+                        w: ds,
+                        h: ds,
+                    },
+                    ds * 0.5,
+                    col,
+                    0,
+                    0.0,
+                );
+                tx += ds + 7.0 * s;
+            }
+            let mut right_bound = row_rect.right() - 10.0 * s;
+            if item.active {
+                let tag = "Active";
+                let tw = kit.text_width(tag, 9.5, crate::overlay::controls::WEIGHT_MEDIUM);
+                kit.text(
+                    tag,
+                    [right_bound - tw, by],
+                    9.5,
+                    crate::overlay::controls::WEIGHT_MEDIUM,
+                    Role::Accent.at(&theme, (0.92 * alpha) as f32),
+                );
+                right_bound -= tw + 10.0 * s;
+            }
+            let max_w = (right_bound - tx).max(10.0);
+            let title = fit_tab_title(
+                &mut kit,
+                &item.title,
+                max_w,
+                crate::overlay::controls::LABEL_PT,
+                if is_sel || item.active {
+                    crate::overlay::controls::WEIGHT_MEDIUM
+                } else {
+                    crate::elements::kit::WEIGHT_REGULAR
+                },
+            );
+            if !title.is_empty() {
+                let py = row_rect.y + (row_rect.h - lbl_h) * 0.5 + lbl_base;
+                kit.text(
+                    &title,
+                    [tx, py],
+                    crate::overlay::controls::LABEL_PT,
+                    if is_sel || item.active {
+                        crate::overlay::controls::WEIGHT_MEDIUM
+                    } else {
+                        crate::elements::kit::WEIGHT_REGULAR
+                    },
+                    Role::Fg.at(&theme, (if is_sel { 1.0 } else { 0.86 } * alpha) as f32),
+                );
+            }
+        }
+    }
+
+    // ---- Inline GPU Tab Rename -----------------------------------------------
+
+    #[cfg(windows)]
+    pub fn open_win_rename(&mut self, tab_idx: usize, current_title: String, now: f64) {
+        self.close_win_submodals();
+        let dur = self.win_tab_duration(Self::WIN_POPUP_OPEN_SECONDS);
+        self.win_rename = Some(WinTabRename {
+            tab_idx,
+            text: current_title,
+            opened_at: now,
+            animating: dur > 0.0,
+            hovered: None,
+        });
+        self.chrome_dirty = true;
+        if dur > 0.0 {
+            self.pacer.note_animation(now, dur);
+        }
+        self.pacer.wake_once(now);
+    }
+
+    #[cfg(windows)]
+    pub fn close_win_rename(&mut self, now: f64) {
+        if self.win_rename.take().is_some() {
+            self.chrome_dirty = true;
+            self.pacer.wake_once(now);
+        }
+    }
+
+    #[cfg(windows)]
+    #[must_use]
+    pub fn win_rename_open(&self) -> bool {
+        self.win_rename.is_some()
+    }
+
+    #[cfg(windows)]
+    fn win_rename_layout(&self) -> WinRenameLayout {
+        let s = self.layout.scale * self.layout.ui_scale;
+        let vw = self.layout.viewport[0];
+        let vh = self.layout.viewport[1];
+        let panel_w = (368.0 * s).min((vw - 24.0 * s).max(220.0));
+        let pad_x = 18.0 * s;
+        let pad_top = 16.0 * s;
+        let eyebrow_h = 16.0 * s;
+        let input_h = 32.0 * s;
+        let btn_h = 28.0 * s;
+        let pad_bottom = 16.0 * s;
+        let panel_h = pad_top + eyebrow_h + 8.0 * s + input_h + 16.0 * s + btn_h + pad_bottom;
+        let panel = crate::elements::kit::Rect {
+            x: ((vw - panel_w) * 0.5).max(8.0),
+            y: ((vh - panel_h) * 0.36).max(self.layout.chrome_top + 12.0 * s),
+            w: panel_w,
+            h: panel_h,
+        };
+        let input = crate::elements::kit::Rect {
+            x: panel.x + pad_x,
+            y: panel.y + pad_top + eyebrow_h + 8.0 * s,
+            w: panel.w - 2.0 * pad_x,
+            h: input_h,
+        };
+        let save_w = 88.0 * s;
+        let cancel_w = 82.0 * s;
+        let btn_y = panel.bottom() - pad_bottom - btn_h;
+        let save = crate::elements::kit::Rect {
+            x: panel.right() - pad_x - save_w,
+            y: btn_y,
+            w: save_w,
+            h: btn_h,
+        };
+        let cancel = crate::elements::kit::Rect {
+            x: save.x - 8.0 * s - cancel_w,
+            y: btn_y,
+            w: cancel_w,
+            h: btn_h,
+        };
+        WinRenameLayout {
+            panel,
+            eyebrow_y: panel.y + pad_top,
+            input,
+            cancel,
+            save,
+        }
+    }
+
+    #[cfg(windows)]
+    pub fn win_rename_pointer_move(&mut self, point: [f64; 2], now: f64) -> bool {
+        if self.win_rename.is_none() {
+            return false;
+        }
+        let layout = self.win_rename_layout();
+        let next = if win_rect_contains(layout.save, point) {
+            Some(true)
+        } else if win_rect_contains(layout.cancel, point) {
+            Some(false)
+        } else {
+            None
+        };
+        if let Some(rename) = &mut self.win_rename
+            && rename.hovered != next
+        {
+            rename.hovered = next;
+            self.chrome_dirty = true;
+            self.pacer.wake_once(now);
+        }
+        next.is_some()
+    }
+
+    #[cfg(windows)]
+    pub fn win_rename_click(&mut self, point: [f64; 2], now: f64) -> Option<WinRenameResult> {
+        let rename = self.win_rename.as_ref()?.clone();
+        let layout = self.win_rename_layout();
+        if win_rect_contains(layout.save, point) {
+            self.win_rename = None;
+            self.chrome_dirty = true;
+            self.pacer.wake_once(now);
+            Some(WinRenameResult::Commit {
+                tab_idx: rename.tab_idx,
+                title: rename.text,
+            })
+        } else if win_rect_contains(layout.cancel, point) || !win_rect_contains(layout.panel, point) {
+            self.win_rename = None;
+            self.chrome_dirty = true;
+            self.pacer.wake_once(now);
+            Some(WinRenameResult::Cancel)
+        } else {
+            None
+        }
+    }
+
+    #[cfg(windows)]
+    pub fn win_rename_key(
+        &mut self,
+        vk: u16,
+        ctrl: bool,
+        now: f64,
+    ) -> Option<WinRenameResult> {
+        const VK_BACK: u16 = 0x08;
+        const VK_RETURN: u16 = 0x0D;
+        const VK_ESCAPE: u16 = 0x1B;
+        const VK_DELETE: u16 = 0x2E;
+
+        let rename = self.win_rename.as_mut()?;
+        match vk {
+            VK_ESCAPE => {
+                self.win_rename = None;
+                self.chrome_dirty = true;
+                self.pacer.wake_once(now);
+                Some(WinRenameResult::Cancel)
+            }
+            VK_RETURN => {
+                let res = WinRenameResult::Commit {
+                    tab_idx: rename.tab_idx,
+                    title: rename.text.clone(),
+                };
+                self.win_rename = None;
+                self.chrome_dirty = true;
+                self.pacer.wake_once(now);
+                Some(res)
+            }
+            VK_BACK => {
+                if ctrl {
+                    rename.text.clear();
+                } else {
+                    rename.text.pop();
+                }
+                self.chrome_dirty = true;
+                self.pacer.wake_once(now);
+                None
+            }
+            VK_DELETE | 0x41 if vk == VK_DELETE || ctrl => {
+                rename.text.clear();
+                self.chrome_dirty = true;
+                self.pacer.wake_once(now);
+                None
+            }
+            _ => None,
+        }
+    }
+
+    #[cfg(windows)]
+    pub fn win_rename_char(&mut self, ch: char, now: f64) {
+        if ch.is_control() {
+            return;
+        }
+        let Some(rename) = &mut self.win_rename else {
+            return;
+        };
+        if rename.text.chars().count() < 64 {
+            rename.text.push(ch);
+            self.chrome_dirty = true;
+            self.pacer.wake_once(now);
+        }
+    }
+
+    #[cfg(windows)]
+    fn draw_win_rename(&mut self, atlas: &mut mt_atlas::Atlas, now: f64) {
+        let Some(rename) = self.win_rename.clone() else {
+            return;
+        };
+        let (alpha, y_shift) = self.modal_entrance(rename.opened_at, rename.animating, now);
+        let s = self.layout.scale * self.layout.ui_scale;
+        let layout = self.win_rename_layout();
+        let m = self.dock_metrics();
+        let vw = self.layout.viewport[0];
+        let vh = self.layout.viewport[1];
+        let mut kit = Kit::new(atlas, &mut self.ui_faces, &mut self.top, &self.theme, m);
+
+        draw_win_scrim(&mut kit, vw, vh, alpha);
+        let panel_rect = crate::elements::kit::Rect {
+            x: layout.panel.x,
+            y: layout.panel.y + y_shift,
+            w: layout.panel.w,
+            h: layout.panel.h,
+        };
+        crate::overlay::controls::panel(&mut kit, panel_rect, 12.0, alpha, s, false);
+
+        let (eb_base, _) = kit.text_metrics(
+            crate::overlay::controls::EYEBROW_PT,
             crate::overlay::controls::WEIGHT_MEDIUM,
-            crate::elements::kit::with_alpha(0xFFFF_FFFF, alpha as f32),
+        );
+        crate::overlay::controls::eyebrow(
+            &mut kit,
+            "RENAME TAB",
+            panel_rect.x + 18.0 * s,
+            layout.eyebrow_y + y_shift + eb_base,
+            alpha,
+        );
+
+        let theme = *kit.theme();
+        let input_rect = crate::elements::kit::Rect {
+            x: layout.input.x,
+            y: layout.input.y + y_shift,
+            w: layout.input.w,
+            h: layout.input.h,
+        };
+        kit.panel(
+            input_rect,
+            7.0 * s,
+            Role::Fg.at(&theme, (0.06 * alpha) as f32),
+            Role::Accent.at(&theme, (0.65 * alpha) as f32),
+            m.hairline,
+        );
+        let (i_base, i_h) = kit.text_metrics(
+            crate::overlay::controls::LABEL_PT,
+            crate::elements::kit::WEIGHT_REGULAR,
+        );
+        let iy = input_rect.y + (input_rect.h - i_h) * 0.5 + i_base;
+        let ix = input_rect.x + 10.0 * s;
+        if rename.text.is_empty() {
+            kit.text(
+                "Leave empty for shell title",
+                [ix, iy],
+                crate::overlay::controls::LABEL_PT,
+                crate::elements::kit::WEIGHT_REGULAR,
+                Role::Dim.at(&theme, (0.55 * alpha) as f32),
+            );
+        } else {
+            let shown = fit_tab_title(
+                &mut kit,
+                &rename.text,
+                (input_rect.w - 22.0 * s).max(16.0),
+                crate::overlay::controls::LABEL_PT,
+                crate::elements::kit::WEIGHT_REGULAR,
+            );
+            kit.text(
+                &shown,
+                [ix, iy],
+                crate::overlay::controls::LABEL_PT,
+                crate::elements::kit::WEIGHT_REGULAR,
+                Role::Fg.at(&theme, (0.96 * alpha) as f32),
+            );
+            let tw = kit.text_width(
+                &shown,
+                crate::overlay::controls::LABEL_PT,
+                crate::elements::kit::WEIGHT_REGULAR,
+            );
+            kit.push_shape(crate::shape::ShapeInstance {
+                origin: [(ix + tw + 1.5 * s) as f32, (input_rect.y + 7.0 * s) as f32],
+                size: [(1.5 * self.layout.scale).max(1.0) as f32, (input_rect.h - 14.0 * s) as f32],
+                radius: 0.0,
+                stroke_w: 0.0,
+                fill: Role::Accent.at(&theme, (0.92 * alpha) as f32),
+                stroke_col: 0,
+                birth_ms: 0,
+                anim: 0,
+                square_corners: 0,
+            });
+        }
+
+        let btn_pt = 11.5;
+        draw_win_modal_button(
+            &mut kit,
+            crate::elements::kit::Rect {
+                x: layout.cancel.x,
+                y: layout.cancel.y + y_shift,
+                w: layout.cancel.w,
+                h: layout.cancel.h,
+            },
+            "Cancel",
+            btn_pt,
+            alpha,
+            s,
+            m.hairline,
+            rename.hovered == Some(false),
+            false,
+            false,
+        );
+        draw_win_modal_button(
+            &mut kit,
+            crate::elements::kit::Rect {
+                x: layout.save.x,
+                y: layout.save.y + y_shift,
+                w: layout.save.w,
+                h: layout.save.h,
+            },
+            "Rename",
+            btn_pt,
+            alpha,
+            s,
+            m.hairline,
+            rename.hovered == Some(true),
+            true,
+            false,
         );
     }
 
@@ -3217,6 +3949,89 @@ fn next_enabled_popup_index(
         }
     }
     None
+}
+
+#[cfg(windows)]
+fn draw_win_scrim(kit: &mut Kit<'_>, vw: f64, vh: f64, alpha: f64) {
+    kit.push_shape(crate::shape::ShapeInstance {
+        origin: [0.0, 0.0],
+        size: [vw as f32, vh as f32],
+        radius: 0.0,
+        stroke_w: 0.0,
+        fill: crate::elements::kit::with_alpha(0x0000_00FF, (0.45 * alpha) as f32),
+        stroke_col: 0,
+        birth_ms: 0,
+        anim: 0,
+        square_corners: 0,
+    });
+}
+
+#[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
+fn draw_win_modal_button(
+    kit: &mut Kit<'_>,
+    rect: crate::elements::kit::Rect,
+    label: &str,
+    size_pt: f64,
+    alpha: f64,
+    s: f64,
+    hairline: f64,
+    hovered: bool,
+    focused: bool,
+    destructive: bool,
+) {
+    let theme = *kit.theme();
+    let (base, line_h) = kit.text_metrics(size_pt, crate::overlay::controls::WEIGHT_MEDIUM);
+    let fill = if destructive {
+        Role::Err.at(&theme, (if hovered { 0.92 } else { 0.78 } * alpha) as f32)
+    } else if focused {
+        Role::Accent.at(&theme, (if hovered { 0.34 } else { 0.22 } * alpha) as f32)
+    } else {
+        Role::Fg.at(&theme, (if hovered { 0.14 } else { 0.07 } * alpha) as f32)
+    };
+    let stroke = if destructive {
+        if focused {
+            Role::Fg.at(&theme, (0.70 * alpha) as f32)
+        } else {
+            0
+        }
+    } else if focused {
+        Role::Accent.at(&theme, (0.65 * alpha) as f32)
+    } else {
+        crate::elements::kit::with_alpha(theme.line2(), alpha as f32)
+    };
+    let sw = if destructive && !focused { 0.0 } else { hairline };
+    kit.panel(rect, 6.0 * s, fill, stroke, sw);
+    let lw = kit.text_width(label, size_pt, crate::overlay::controls::WEIGHT_MEDIUM);
+    let fg = if destructive {
+        crate::elements::kit::with_alpha(0xFFFF_FFFF, alpha as f32)
+    } else {
+        Role::Fg.at(&theme, (0.94 * alpha) as f32)
+    };
+    kit.text(
+        label,
+        [rect.x + (rect.w - lw) * 0.5, rect.y + (rect.h - line_h) * 0.5 + base],
+        size_pt,
+        crate::overlay::controls::WEIGHT_MEDIUM,
+        fg,
+    );
+}
+
+#[cfg(windows)]
+struct WinSwitcherLayout {
+    panel: crate::elements::kit::Rect,
+    eyebrow_y: f64,
+    search: crate::elements::kit::Rect,
+    rows: Vec<(usize, crate::elements::kit::Rect)>,
+}
+
+#[cfg(windows)]
+struct WinRenameLayout {
+    panel: crate::elements::kit::Rect,
+    eyebrow_y: f64,
+    input: crate::elements::kit::Rect,
+    cancel: crate::elements::kit::Rect,
+    save: crate::elements::kit::Rect,
 }
 
 #[cfg(windows)]

@@ -259,6 +259,10 @@ impl Renderer {
             #[cfg(windows)]
             win_confirm: None,
             #[cfg(windows)]
+            win_switcher: None,
+            #[cfg(windows)]
+            win_rename: None,
+            #[cfg(windows)]
             win_caption_hover: None,
             #[cfg(windows)]
             win_caption_pressed: None,

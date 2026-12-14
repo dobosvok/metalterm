@@ -5,13 +5,16 @@ use std::rc::Rc;
 use mt_core::{Button, MouseEvent, MouseModifiers, settings::BellMode};
 use mt_gpu::{
     Cadence, GpuContext, OverlayKind, Present, Renderer, SecondaryClickAction, ShellAction,
-    WinCaptionButton, WinConfirmResult, WinPopupItem, WinTabHit, WinTabItem,
+    TabActivity, WinCaptionButton, WinConfirmResult, WinPopupItem, WinRenameResult,
+    WinSwitcherResult, WinTabHit, WinTabItem,
 };
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{DWMWINDOWATTRIBUTE, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect, MonitorFromWindow,
     ScreenToClient, ValidateRect,
 };
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::System::Diagnostics::Debug::MessageBeep;
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::Input::Ime::{
@@ -25,24 +28,28 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::{
     ABE_BOTTOM, ABE_LEFT, ABE_RIGHT, ABE_TOP, ABM_GETAUTOHIDEBAREX, ABM_GETSTATE, ABS_AUTOHIDE,
-    APPBARDATA, DragAcceptFiles, DragFinish, DragQueryFileW, HDROP, SHAppBarMessage, ShellExecuteW,
+    APPBARDATA, DragAcceptFiles, DragFinish, DragQueryFileW, HDROP, ITaskbarList3, SHAppBarMessage,
+    ShellExecuteW, TBPF_ERROR, TBPF_INDETERMINATE, TBPF_NOPROGRESS, TBPF_NORMAL, TBPF_PAUSED,
+    TaskbarList,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DestroyWindow, EnableMenuItem, GetClientRect,
-    GetSystemMenu, GetWindowLongPtrW, GetWindowPlacement, GWLP_USERDATA, HTCAPTION, HTCLIENT,
-    HTCLOSE, HTMAXBUTTON, HTMINBUTTON, HTTOP, HTTOPLEFT, HTTOPRIGHT, IDC_ARROW, IDC_HAND,
-    IDC_IBEAM, IsZoomed, KillTimer, LoadCursorW, MF_BYCOMMAND, MF_ENABLED, MF_GRAYED,
+    CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DestroyWindow, EnableMenuItem, FLASHW_TIMERNOFG,
+    FLASHW_TRAY, FLASHWINFO, FlashWindowEx, GWL_EXSTYLE, GWLP_USERDATA, GetClientRect, GetSystemMenu,
+    GetWindowLongPtrW, GetWindowLongW, GetWindowPlacement, HTCAPTION, HTCLIENT, HTCLOSE,
+    HTMAXBUTTON, HTMINBUTTON, HTTOP, HTTOPLEFT, HTTOPRIGHT, IDC_ARROW, IDC_HAND, IDC_IBEAM,
+    IsZoomed, KillTimer, LWA_ALPHA, LoadCursorW, MF_BYCOMMAND, MF_ENABLED, MF_GRAYED,
     NCCALCSIZE_PARAMS, PostMessageW, PostQuitMessage, SC_MAXIMIZE, SC_MINIMIZE, SC_MOVE,
     SC_RESTORE, SC_SIZE, SM_CXPADDEDBORDER, SM_CYSIZEFRAME, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE,
-    SW_SHOW, SW_SHOWMAXIMIZED, SWP_NOACTIVATE, SWP_NOZORDER, SetCursor, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-    TrackPopupMenu, WHEEL_DELTA, WINDOWPLACEMENT, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE,
-    WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE,
-    WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KILLFOCUS,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCCREATE, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP,
-    WM_NCMOUSEMOVE, WM_NCRBUTTONUP, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR,
-    WM_SETFOCUS, WM_SIZE, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_TIMER,
+    SW_SHOW, SW_SHOWMAXIMIZED, SWP_NOACTIVATE, SWP_NOZORDER, SetCursor, SetLayeredWindowAttributes,
+    SetTimer, SetWindowLongPtrW, SetWindowLongW, SetWindowPos, SetWindowTextW, ShowWindow,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, WHEEL_DELTA, WINDOWPLACEMENT, WM_APP,
+    WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES,
+    WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION,
+    WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCACTIVATE, WM_NCCALCSIZE,
+    WM_NCCREATE, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMOUSEMOVE, WM_NCRBUTTONUP,
+    WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SIZE, WM_SYSCOMMAND,
+    WM_SYSKEYDOWN, WM_TIMER, WS_EX_LAYERED,
 };
 use windows_core::{HSTRING, PCWSTR};
 
@@ -78,6 +85,7 @@ const CMD_TAB_DUPLICATE: u32 = 20;
 const CMD_TAB_CLOSE: u32 = 21;
 const CMD_TAB_CLOSE_OTHERS: u32 = 22;
 const CMD_TAB_CLOSE_RIGHT: u32 = 23;
+const CMD_TAB_RENAME: u32 = 24;
 const CMD_SHELL_BASE: u32 = 100;
 
 fn autoscroll_lines_per_second(overshoot: f64) -> f64 {
@@ -230,6 +238,116 @@ fn load_window_placement() -> Option<WindowPlacementState> {
     })
 }
 
+struct TaskbarProgress {
+    inner: Option<ITaskbarList3>,
+    last_state: Option<TabActivity>,
+}
+
+impl TaskbarProgress {
+    fn new() -> Self {
+        let inner = unsafe {
+            CoCreateInstance::<_, ITaskbarList3>(&TaskbarList, None, CLSCTX_INPROC_SERVER)
+                .ok()
+                .and_then(|tb| tb.HrInit().ok().map(|()| tb))
+        };
+        Self {
+            inner,
+            last_state: None,
+        }
+    }
+
+    fn update(&mut self, hwnd: HWND, activity: TabActivity) {
+        if self.last_state == Some(activity) {
+            return;
+        }
+        self.last_state = Some(activity);
+        let Some(tb) = &self.inner else {
+            return;
+        };
+        unsafe {
+            match activity {
+                TabActivity::Progress(rep) => match rep.state {
+                    mt_core::ProgressState::Indeterminate => {
+                        let _ = tb.SetProgressState(hwnd, TBPF_INDETERMINATE);
+                    }
+                    mt_core::ProgressState::Set => {
+                        let _ = tb.SetProgressState(hwnd, TBPF_NORMAL);
+                        let _ = tb.SetProgressValue(
+                            hwnd,
+                            u64::from(rep.progress.unwrap_or(0).min(100)),
+                            100,
+                        );
+                    }
+                    mt_core::ProgressState::Error => {
+                        let _ = tb.SetProgressState(hwnd, TBPF_ERROR);
+                        let _ = tb.SetProgressValue(
+                            hwnd,
+                            u64::from(rep.progress.unwrap_or(100).min(100)),
+                            100,
+                        );
+                    }
+                    mt_core::ProgressState::Pause => {
+                        let _ = tb.SetProgressState(hwnd, TBPF_PAUSED);
+                        let _ = tb.SetProgressValue(
+                            hwnd,
+                            u64::from(rep.progress.unwrap_or(50).min(100)),
+                            100,
+                        );
+                    }
+                },
+                _ => {
+                    let _ = tb.SetProgressState(hwnd, TBPF_NOPROGRESS);
+                }
+            }
+        }
+    }
+}
+
+fn flash_taskbar_if_inactive(hwnd: HWND, window_active: bool) {
+    if window_active {
+        return;
+    }
+    let info = FLASHWINFO {
+        cbSize: size_of::<FLASHWINFO>() as u32,
+        hwnd,
+        dwFlags: FLASHW_TRAY | FLASHW_TIMERNOFG,
+        uCount: 3,
+        dwTimeout: 0,
+    };
+    unsafe {
+        let _ = FlashWindowEx(&info);
+    }
+}
+
+fn apply_window_appearance(hwnd: HWND, opacity: f64, transparent_bars: bool) {
+    let backdrop: u32 = if opacity < 0.96 {
+        3 // DWMSBT_TRANSIENTWINDOW (Acrylic)
+    } else if transparent_bars {
+        2 // DWMSBT_MAINWINDOW (Mica)
+    } else {
+        1 // DWMSBT_NONE
+    };
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWINDOWATTRIBUTE(38),
+            (&raw const backdrop).cast(),
+            size_of::<u32>() as u32,
+        );
+        let ex = GetWindowLongW(hwnd, GWL_EXSTYLE);
+        let layered_flag = WS_EX_LAYERED.0 as i32;
+        if opacity < 0.995 {
+            if (ex & layered_flag) == 0 {
+                SetWindowLongW(hwnd, GWL_EXSTYLE, ex | layered_flag);
+            }
+            let alpha = (opacity.clamp(0.35, 1.0) * 255.0).round() as u8;
+            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA);
+        } else if (ex & layered_flag) != 0 {
+            SetWindowLongW(hwnd, GWL_EXSTYLE, ex & !layered_flag);
+        }
+    }
+}
+
 pub struct WindowState {
     hwnd: HWND,
     ctx: Rc<GpuContext>,
@@ -248,6 +366,9 @@ pub struct WindowState {
     click_count: u8,
     last_click_time: f64,
     last_click_pos: (i32, i32),
+    last_tab_click_time: f64,
+    last_tab_click_pos: (i32, i32),
+    last_tab_click_idx: Option<usize>,
     hovered_link: bool,
     hovered_settings_button: bool,
     hovered_tab: Option<WinTabHit>,
@@ -255,12 +376,16 @@ pub struct WindowState {
     pressed_caption: Option<WinCaptionButton>,
     hovered_popup_item: bool,
     hovered_confirm_btn: bool,
+    hovered_switcher_row: bool,
+    hovered_rename_btn: bool,
     tracking_mouse: bool,
     tracking_nc_mouse: bool,
     window_active: bool,
+    taskbar: TaskbarProgress,
     tab_labels: Vec<String>,
     tab_ids: Vec<u64>,
     tab_shells: Vec<Option<String>>,
+    tab_custom_titles: Vec<Option<String>>,
     next_tab_id: u64,
     plus_press_start: Option<f64>,
     plus_menu_opened: bool,
@@ -359,6 +484,9 @@ impl WindowState {
             click_count: 0,
             last_click_time: 0.0,
             last_click_pos: (0, 0),
+            last_tab_click_time: 0.0,
+            last_tab_click_pos: (0, 0),
+            last_tab_click_idx: None,
             hovered_link: false,
             hovered_settings_button: false,
             hovered_tab: None,
@@ -366,12 +494,16 @@ impl WindowState {
             pressed_caption: None,
             hovered_popup_item: false,
             hovered_confirm_btn: false,
+            hovered_switcher_row: false,
+            hovered_rename_btn: false,
             tracking_mouse: false,
             tracking_nc_mouse: false,
             window_active: true,
+            taskbar: TaskbarProgress::new(),
             tab_labels: vec![shell_display_label(None)],
             tab_ids: vec![1],
             tab_shells: vec![None],
+            tab_custom_titles: vec![None],
             next_tab_id: 2,
             plus_press_start: None,
             plus_menu_opened: false,
@@ -383,6 +515,11 @@ impl WindowState {
             wheel_accum: 0,
             in_size_move: false,
         };
+        apply_window_appearance(
+            state.hwnd,
+            state.active().window_opacity(),
+            state.active().transparent_bars(),
+        );
         state.sync_title();
         state.sync_tabs_chrome(now);
         Ok(state)
@@ -449,6 +586,9 @@ impl WindowState {
                 if idx < self.tab_shells.len() {
                     self.tab_shells.remove(idx);
                 }
+                if idx < self.tab_custom_titles.len() {
+                    self.tab_custom_titles.remove(idx);
+                }
                 if self.active >= self.tabs.len() {
                     self.active = self.tabs.len() - 1;
                 } else if idx < self.active {
@@ -466,10 +606,20 @@ impl WindowState {
         if let Some(osc52) = self.active_mut().take_clipboard_request() {
             clipboard::write_text(self.hwnd, &osc52);
         }
-        if let Some(bell) = self.active_mut().take_bell()
-            && bell == BellMode::Audible
-        {
-            let _ = unsafe { MessageBeep(windows::Win32::UI::WindowsAndMessaging::MB_OK) };
+        let window_active = self.window_active;
+        for (i, tab) in self.tabs.iter_mut().enumerate() {
+            if let Some(bell) = tab.take_bell() {
+                match bell {
+                    BellMode::Audible if i == self.active => {
+                        let _ = unsafe { MessageBeep(windows::Win32::UI::WindowsAndMessaging::MB_OK) };
+                    }
+                    BellMode::Attention => flash_taskbar_if_inactive(self.hwnd, window_active),
+                    _ => {}
+                }
+            }
+            if tab.take_notification().is_some() {
+                flash_taskbar_if_inactive(self.hwnd, window_active);
+            }
         }
         if self.active_mut().took_setting_change() {
             for i in 0..self.tabs.len() {
@@ -477,9 +627,16 @@ impl WindowState {
                     self.tabs[i].adopt_all_settings();
                 }
             }
+            apply_window_appearance(
+                self.hwnd,
+                self.active().window_opacity(),
+                self.active().transparent_bars(),
+            );
         }
         self.sync_title();
         self.sync_tabs_chrome(now);
+        let activity = self.active().tab_activity().activity;
+        self.taskbar.update(self.hwnd, activity);
 
         if self.width == 0 || self.height == 0 {
             return false;
@@ -513,6 +670,15 @@ impl WindowState {
     }
 
     fn tab_title_at(&self, i: usize) -> String {
+        if let Some(custom) = self
+            .tab_custom_titles
+            .get(i)
+            .and_then(|t| t.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return custom.to_owned();
+        }
         let fallback = self
             .tab_labels
             .get(i)
@@ -598,10 +764,12 @@ impl WindowState {
         let label = self.tab_labels.remove(from);
         let id = self.tab_ids.remove(from);
         let shell = self.tab_shells.remove(from);
+        let custom = self.tab_custom_titles.remove(from);
         self.tabs.insert(to, tab);
         self.tab_labels.insert(to, label);
         self.tab_ids.insert(to, id);
         self.tab_shells.insert(to, shell);
+        self.tab_custom_titles.insert(to, custom);
         self.active = to;
         self.sync_title();
         self.sync_tabs_chrome(now);
@@ -634,6 +802,7 @@ impl WindowState {
         self.tab_labels.insert(pos, shell_display_label(shell));
         self.tab_ids.insert(pos, id);
         self.tab_shells.insert(pos, shell.map(str::to_owned));
+        self.tab_custom_titles.insert(pos, None);
         self.active = pos;
         self.sync_title();
         self.sync_tabs_chrome(now);
@@ -814,6 +983,9 @@ impl WindowState {
         if idx < self.tab_shells.len() {
             self.tab_shells.remove(idx);
         }
+        if idx < self.tab_custom_titles.len() {
+            self.tab_custom_titles.remove(idx);
+        }
         if self.active >= self.tabs.len() {
             self.active = self.tabs.len() - 1;
         } else if idx < self.active {
@@ -845,6 +1017,7 @@ impl WindowState {
         let kept_label = self.tab_labels.swap_remove(keep_idx);
         let kept_id = self.tab_ids.swap_remove(keep_idx);
         let kept_shell = self.tab_shells.swap_remove(keep_idx);
+        let kept_custom = self.tab_custom_titles.swap_remove(keep_idx);
         self.tabs.clear();
         self.tabs.push(kept_tab);
         self.tab_labels.clear();
@@ -853,6 +1026,8 @@ impl WindowState {
         self.tab_ids.push(kept_id);
         self.tab_shells.clear();
         self.tab_shells.push(kept_shell);
+        self.tab_custom_titles.clear();
+        self.tab_custom_titles.push(kept_custom);
         self.active = 0;
         self.hovered_tab = None;
         self.active_mut().set_win_tab_hover(None, now);
@@ -877,6 +1052,7 @@ impl WindowState {
         self.tab_labels.truncate(target_len);
         self.tab_ids.truncate(target_len);
         self.tab_shells.truncate(target_len);
+        self.tab_custom_titles.truncate(target_len);
         if self.active >= self.tabs.len() {
             self.active = self.tabs.len() - 1;
         }
@@ -889,6 +1065,58 @@ impl WindowState {
 
     fn close_active_tab(&mut self, now: f64) {
         self.request_close(PendingWinClose::Tab(self.active), now);
+    }
+
+    fn open_tab_switcher(&mut self, now: f64) {
+        self.cancel_tab_drag(now, true);
+        self.cancel_plus_press(now);
+        self.hovered_popup_item = false;
+        self.active_mut().close_win_popup(now);
+        self.hovered_switcher_row = false;
+        let active = self.active;
+        self.active_mut().open_win_switcher(active, now);
+    }
+
+    fn open_tab_rename(&mut self, idx: usize, now: f64) {
+        if idx >= self.tabs.len() {
+            return;
+        }
+        self.cancel_tab_drag(now, true);
+        self.cancel_plus_press(now);
+        self.hovered_popup_item = false;
+        self.active_mut().close_win_popup(now);
+        self.hovered_rename_btn = false;
+        let current = self
+            .tab_custom_titles
+            .get(idx)
+            .and_then(|t| t.clone())
+            .unwrap_or_else(|| self.tab_title_at(idx));
+        self.active_mut().open_win_rename(idx, current, now);
+    }
+
+    fn commit_tab_rename(&mut self, tab_idx: usize, title: String, now: f64) {
+        self.hovered_rename_btn = false;
+        if tab_idx < self.tab_custom_titles.len() {
+            let trimmed = title.trim();
+            self.tab_custom_titles[tab_idx] = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+        }
+        self.sync_title();
+        self.sync_tabs_chrome(now);
+    }
+
+    fn clear_chrome_hover(&mut self, now: f64) {
+        if self.hovered_caption.is_some() {
+            self.hovered_caption = None;
+            self.active_mut().set_win_caption_hover(None, now);
+        }
+        if self.hovered_settings_button {
+            self.hovered_settings_button = false;
+            self.active_mut().set_settings_button_hovered(false, now);
+        }
+        if self.hovered_tab.is_some() {
+            self.hovered_tab = None;
+            self.active_mut().set_win_tab_hover(None, now);
+        }
     }
 
     fn handle_popup_command(&mut self, id: u32, now: f64) {
@@ -906,6 +1134,10 @@ impl WindowState {
                 let idx = popup_tab.unwrap_or(self.active).min(self.tabs.len().saturating_sub(1));
                 let shell = self.tab_shells.get(idx).cloned().flatten();
                 self.new_tab_with_shell_at(shell.as_deref(), (idx + 1).min(self.tabs.len()), now);
+            }
+            CMD_TAB_RENAME => {
+                let idx = popup_tab.unwrap_or(self.active);
+                self.open_tab_rename(idx, now);
             }
             CMD_TAB_CLOSE => {
                 let idx = popup_tab.unwrap_or(self.active);
@@ -969,6 +1201,14 @@ impl WindowState {
             WinPopupItem {
                 id: CMD_TAB_DUPLICATE,
                 label: "Duplicate Tab".to_owned(),
+                shortcut: None,
+                enabled: true,
+                separator_before: false,
+                accent_dot: false,
+            },
+            WinPopupItem {
+                id: CMD_TAB_RENAME,
+                label: "Rename Tab".to_owned(),
                 shortcut: None,
                 enabled: true,
                 separator_before: false,
@@ -1056,7 +1296,7 @@ impl WindowState {
             ShellAction::Copy => self.copy_selection(now),
             ShellAction::Paste => self.paste_clipboard(now),
             ShellAction::OpenSettings => self.open_settings_window(),
-            ShellAction::ShowAllTabs => {}
+            ShellAction::ShowAllTabs => self.open_tab_switcher(now),
         }
     }
 
@@ -1074,6 +1314,7 @@ impl WindowState {
             AppShortcut::CloseTab => self.close_active_tab(now),
             AppShortcut::NextTab => self.handle_shell_action(ShellAction::NextTab, now),
             AppShortcut::PrevTab => self.handle_shell_action(ShellAction::PreviousTab, now),
+            AppShortcut::ShowAllTabs => self.open_tab_switcher(now),
             AppShortcut::SelectTab(idx) => {
                 let target = if idx >= 8 {
                     self.tabs.len().saturating_sub(1)
@@ -1301,6 +1542,43 @@ impl WindowState {
             return;
         }
 
+        if self.active().win_rename_open() {
+            if pressed && button == Button::Left {
+                match self
+                    .active_mut()
+                    .win_rename_click([f64::from(x), f64::from(y)], now)
+                {
+                    Some(WinRenameResult::Commit { tab_idx, title }) => {
+                        self.commit_tab_rename(tab_idx, title, now);
+                    }
+                    Some(WinRenameResult::Cancel) => {
+                        self.hovered_rename_btn = false;
+                    }
+                    None => {}
+                }
+            }
+            return;
+        }
+
+        if self.active().win_switcher_open() {
+            if pressed && button == Button::Left {
+                match self
+                    .active_mut()
+                    .win_switcher_click([f64::from(x), f64::from(y)], now)
+                {
+                    Some(WinSwitcherResult::Select(idx)) => {
+                        self.hovered_switcher_row = false;
+                        self.switch_to_tab(idx, now);
+                    }
+                    Some(WinSwitcherResult::Cancel) => {
+                        self.hovered_switcher_row = false;
+                    }
+                    None => {}
+                }
+            }
+            return;
+        }
+
         if !pressed && button == Button::Left && self.plus_menu_opened {
             self.plus_menu_opened = false;
             if self.active().win_popup_open()
@@ -1397,6 +1675,20 @@ impl WindowState {
                 if let Some(hit) = self.active().win_tab_hit_test([f64::from(x), f64::from(y)]) {
                     match hit {
                         WinTabHit::Tab(idx) => {
+                            let dbl_secs = f64::from(unsafe { GetDoubleClickTime() }) / 1000.0;
+                            let is_double = self.last_tab_click_idx == Some(idx)
+                                && (now - self.last_tab_click_time) <= dbl_secs
+                                && (x - self.last_tab_click_pos.0).abs() <= 4
+                                && (y - self.last_tab_click_pos.1).abs() <= 4;
+                            if is_double {
+                                self.last_tab_click_idx = None;
+                                self.switch_to_tab(idx, now);
+                                self.open_tab_rename(idx, now);
+                                return;
+                            }
+                            self.last_tab_click_time = now;
+                            self.last_tab_click_pos = (x, y);
+                            self.last_tab_click_idx = Some(idx);
                             self.switch_to_tab(idx, now);
                             if self.tabs.len() > 1
                                 && let Some(rect) = self.active().win_tab_rect(idx)
@@ -1550,37 +1842,31 @@ impl WindowState {
         }
 
         if self.active().win_confirm_open() {
-            if self.hovered_caption.is_some() {
-                self.hovered_caption = None;
-                self.active_mut().set_win_caption_hover(None, now);
-            }
-            if self.hovered_settings_button {
-                self.hovered_settings_button = false;
-                self.active_mut().set_settings_button_hovered(false, now);
-            }
-            if self.hovered_tab.is_some() {
-                self.hovered_tab = None;
-                self.active_mut().set_win_tab_hover(None, now);
-            }
+            self.clear_chrome_hover(now);
             self.hovered_confirm_btn = self
                 .active_mut()
                 .win_confirm_pointer_move([f64::from(x), f64::from(y)], now);
             return;
         }
 
+        if self.active().win_rename_open() {
+            self.clear_chrome_hover(now);
+            self.hovered_rename_btn = self
+                .active_mut()
+                .win_rename_pointer_move([f64::from(x), f64::from(y)], now);
+            return;
+        }
+
+        if self.active().win_switcher_open() {
+            self.clear_chrome_hover(now);
+            self.hovered_switcher_row = self
+                .active_mut()
+                .win_switcher_pointer_move([f64::from(x), f64::from(y)], now);
+            return;
+        }
+
         if self.active().win_popup_open() {
-            if self.hovered_caption.is_some() {
-                self.hovered_caption = None;
-                self.active_mut().set_win_caption_hover(None, now);
-            }
-            if self.hovered_settings_button {
-                self.hovered_settings_button = false;
-                self.active_mut().set_settings_button_hovered(false, now);
-            }
-            if self.hovered_tab.is_some() {
-                self.hovered_tab = None;
-                self.active_mut().set_win_tab_hover(None, now);
-            }
+            self.clear_chrome_hover(now);
             self.hovered_popup_item = self
                 .active_mut()
                 .win_popup_pointer_move([f64::from(x), f64::from(y)], now);
@@ -1588,18 +1874,7 @@ impl WindowState {
         }
 
         if self.active().overlay_kind() != OverlayKind::None {
-            if self.hovered_caption.is_some() {
-                self.hovered_caption = None;
-                self.active_mut().set_win_caption_hover(None, now);
-            }
-            if self.hovered_settings_button {
-                self.hovered_settings_button = false;
-                self.active_mut().set_settings_button_hovered(false, now);
-            }
-            if self.hovered_tab.is_some() {
-                self.hovered_tab = None;
-                self.active_mut().set_win_tab_hover(None, now);
-            }
+            self.clear_chrome_hover(now);
             self.active_mut()
                 .overlay_pointer(Some([f64::from(x), f64::from(y)]), now);
             return;
@@ -1718,7 +1993,10 @@ impl WindowState {
         let _ = unsafe { ScreenToClient(self.hwnd, &mut pt) };
         let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as i32;
 
-        if self.active().win_confirm_open() {
+        if self.active().win_confirm_open()
+            || self.active().win_rename_open()
+            || self.active().win_switcher_open()
+        {
             return;
         }
 
@@ -1792,6 +2070,47 @@ impl WindowState {
                         self.hovered_confirm_btn = false;
                     }
                 }
+            }
+            return true;
+        }
+
+        if self.active().win_rename_open() {
+            let res = self.active_mut().win_rename_key(vk, mods.control, now);
+            if res.is_some() || mods.control {
+                self.suppress_next_char = true;
+            }
+            match res {
+                Some(WinRenameResult::Commit { tab_idx, title }) => {
+                    self.commit_tab_rename(tab_idx, title, now);
+                }
+                Some(WinRenameResult::Cancel) => {
+                    self.hovered_rename_btn = false;
+                }
+                None => {}
+            }
+            return true;
+        }
+
+        if self.active().win_switcher_open() {
+            if matches!(keys::match_shortcut(vk, mods), Some(AppShortcut::ShowAllTabs)) {
+                self.hovered_switcher_row = false;
+                self.active_mut().close_win_switcher(now);
+                self.suppress_next_char = true;
+                return true;
+            }
+            let res = self.active_mut().win_switcher_key(vk, now);
+            if res.is_some() || mods.control {
+                self.suppress_next_char = true;
+            }
+            match res {
+                Some(WinSwitcherResult::Select(idx)) => {
+                    self.hovered_switcher_row = false;
+                    self.switch_to_tab(idx, now);
+                }
+                Some(WinSwitcherResult::Cancel) => {
+                    self.hovered_switcher_row = false;
+                }
+                None => {}
             }
             return true;
         }
@@ -1884,6 +2203,14 @@ impl WindowState {
 
         let now = current_time();
         if self.active().win_confirm_open() || self.active().win_popup_open() {
+            return;
+        }
+        if self.active().win_rename_open() {
+            self.active_mut().win_rename_char(ch, now);
+            return;
+        }
+        if self.active().win_switcher_open() {
+            self.active_mut().win_switcher_char(ch, now);
             return;
         }
         if self.active().overlay_has_focus() {
@@ -2059,6 +2386,8 @@ impl WindowState {
                 if pt.y >= 0 && f64::from(pt.y) < header_h {
                     let c_pt = [f64::from(pt.x), f64::from(pt.y)];
                     if self.active().win_confirm_open()
+                        || self.active().win_rename_open()
+                        || self.active().win_switcher_open()
                         || self.active().win_popup_open()
                         || self.active().overlay_kind() != OverlayKind::None
                     {
@@ -2395,6 +2724,18 @@ impl WindowState {
                         } else {
                             IDC_ARROW
                         }
+                    } else if self.active().win_rename_open() {
+                        if self.hovered_rename_btn {
+                            IDC_HAND
+                        } else {
+                            IDC_ARROW
+                        }
+                    } else if self.active().win_switcher_open() {
+                        if self.hovered_switcher_row {
+                            IDC_HAND
+                        } else {
+                            IDC_ARROW
+                        }
                     } else if self.active().win_popup_open() {
                         if self.hovered_popup_item {
                             IDC_HAND
@@ -2497,6 +2838,11 @@ impl WindowState {
                     tab.adopt_all_settings();
                     tab.pacer.wake_once(now);
                 }
+                apply_window_appearance(
+                    self.hwnd,
+                    self.active().window_opacity(),
+                    self.active().transparent_bars(),
+                );
                 self.sync_title();
                 self.sync_tabs_chrome(now);
                 Some(LRESULT(0))

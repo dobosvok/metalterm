@@ -29,6 +29,7 @@ pub enum AppShortcut {
     CloseTab,
     NextTab,
     PrevTab,
+    ShowAllTabs,
     SelectTab(usize),
     ClearScreen,
     ToggleInputDock,
@@ -95,6 +96,7 @@ pub fn match_shortcut(vk: u16, mods: Modifiers) -> Option<AppShortcut> {
     }
     if mods.shift {
         return match vk {
+            0x41 => Some(AppShortcut::ShowAllTabs),   // A
             0x43 => Some(AppShortcut::Copy),        // C
             0x56 => Some(AppShortcut::Paste),       // V
             0x50 => Some(AppShortcut::Palette),     // P

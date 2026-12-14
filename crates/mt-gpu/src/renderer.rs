@@ -417,6 +417,42 @@ struct WinConfirmDialog {
     hovered: Option<WinConfirmResult>,
 }
 
+/// Outcome returned by the Windows GPU tab-switcher overlay (`ShowAllTabs`).
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WinSwitcherResult {
+    Select(usize),
+    Cancel,
+}
+
+#[cfg(windows)]
+#[derive(Clone, Debug)]
+struct WinTabSwitcher {
+    filter: String,
+    selected: usize,
+    opened_at: f64,
+    animating: bool,
+    hovered: Option<usize>,
+}
+
+/// Outcome returned by the Windows inline GPU tab-rename modal.
+#[cfg(windows)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WinRenameResult {
+    Commit { tab_idx: usize, title: String },
+    Cancel,
+}
+
+#[cfg(windows)]
+#[derive(Clone, Debug)]
+struct WinTabRename {
+    tab_idx: usize,
+    text: String,
+    opened_at: f64,
+    animating: bool,
+    hovered: Option<bool>,
+}
+
 /// One allocation-free activity edge. `revision` changes when the visible state changes
 /// or when a new completion deliberately republishes the same result. `completion_epoch`
 /// identifies the authoritative OSC 133 D result independently of temporary progress
@@ -2233,6 +2269,10 @@ pub struct Renderer {
     win_popup: Option<WinPopupMenu>,
     #[cfg(windows)]
     win_confirm: Option<WinConfirmDialog>,
+    #[cfg(windows)]
+    win_switcher: Option<WinTabSwitcher>,
+    #[cfg(windows)]
+    win_rename: Option<WinTabRename>,
     #[cfg(windows)]
     win_caption_hover: Option<WinCaptionButton>,
     #[cfg(windows)]
